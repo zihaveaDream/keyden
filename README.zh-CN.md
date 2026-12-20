@@ -237,8 +237,6 @@ pwsh -NoProfile -File ./scripts/build-portable.ps1
 
 感谢 **[tasselx/Keyden](https://github.com/tasselx/Keyden)** 的作者 [tasselx](https://github.com/tasselx) 开源 macOS 菜单栏验证器。Windows 移植版沿用了原版的弹出面板与点击复制交互，并参考了账户模型、日期编码、Gist 同步格式和命令行查询规则。
 
-本项目采用 [MIT 许可证](LICENSE)。
+[LINUX DO 社区](https://linux.do/)：提供使用反馈和讨论。
 
-<div align="center">
-  Windows 移植版 · <strong>r3d</strong> &nbsp;|&nbsp; macOS 原版 · <a href="https://github.com/tasselx/Keyden"><strong>tasselx/Keyden</strong></a>
-</div>
+本项目采用 [MIT 许可证](LICENSE)。

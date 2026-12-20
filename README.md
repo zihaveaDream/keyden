@@ -237,8 +237,6 @@ The portable ZIP contains `keyden.exe` at the root (from the formal `keyden-app.
 
 Thank you to [tasselx](https://github.com/tasselx) for open-sourcing **[tasselx/Keyden](https://github.com/tasselx/Keyden)**, the original macOS menu bar authenticator. The Windows port follows its pop-up panel and click-to-copy design, account model, date encoding, Gist format, and CLI lookup conventions.
 
-Released under the [MIT License](LICENSE).
+Thank you to the [LINUX DO community](https://linux.do/) for sharing feedback and discussing keyden.
 
-<div align="center">
-  Windows port · <strong>r3d</strong> &nbsp;|&nbsp; macOS original · <a href="https://github.com/tasselx/Keyden"><strong>tasselx/Keyden</strong></a>
-</div>
+Released under the [MIT License](LICENSE).
