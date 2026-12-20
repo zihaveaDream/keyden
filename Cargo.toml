@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/keyden-core", "crates/keyden-cli", "crates/keyden-app"]
+
+[workspace.package]
+version = "0.1.0"
+repository = "https://github.com/zihaveaDream/keyden"
+edition = "2021"
+license = "MIT"
+authors = ["keyden contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+incremental = false
+
+[profile.release]
+incremental = false
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

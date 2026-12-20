@@ -1,0 +1,38 @@
+[package]
+name = "keyden-core"
+description = "keyden shared core: TOTP, encrypted vault, migration, Gist sync"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+# 隔离迁移夹具构建：排除系统凭据，改用进程内内存凭据与受限数据目录
+migration-fixture = []
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+totp-rs = { version = "5", default-features = false }
+aes-gcm = "0.10"
+rand = "0.8"
+keyring = { version = "3", default-features = false }
+base64 = "0.22"
+percent-encoding = "2"
+dirs = "6"
+ureq = { version = "2", features = ["json"] }
+rxing = "0.7"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# 平台原生凭据存储（否则 keyring 回退到进程内 mock 存储，跨进程丢失）
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }

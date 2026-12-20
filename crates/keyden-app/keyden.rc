@@ -1,0 +1,27 @@
+#define STRINGIFY_(v) #v
+#define STRINGIFY(v) STRINGIFY_(v)
+#define VERSION_TEXT STRINGIFY(KEYDEN_MAJOR) "." STRINGIFY(KEYDEN_MINOR) "." STRINGIFY(KEYDEN_PATCH)
+
+1 ICON "icon.ico"
+
+1 VERSIONINFO
+FILEVERSION KEYDEN_MAJOR,KEYDEN_MINOR,KEYDEN_PATCH,0
+PRODUCTVERSION KEYDEN_MAJOR,KEYDEN_MINOR,KEYDEN_PATCH,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "keyden\0"
+            VALUE "FileDescription", "keyden\0"
+            VALUE "FileVersion", VERSION_TEXT "\0"
+            VALUE "ProductVersion", VERSION_TEXT "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
