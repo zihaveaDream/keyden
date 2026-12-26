@@ -14,7 +14,7 @@ use keyden_core::models::{Token, Vault, VaultError};
 use keyden_core::store::VaultStore;
 
 const QUEUE_CAPACITY: usize = 32;
-const MAX_BATCH_TOKENS: usize = 4096;
+pub(crate) const MAX_BATCH_TOKENS: usize = 4096;
 const THREAD_NAME: &str = "keyden-vault-writer";
 
 const ERR_STALE: &str = "stale";

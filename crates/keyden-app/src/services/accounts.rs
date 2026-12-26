@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use keyden_core::models::{Token, Vault};
 use keyden_core::otp;
 
-use super::codes::Codes;
+use super::codes::{CodeMoment, Codes};
 
 const INVALID_INDEX_ERROR: &str = "invalid account index";
 /// 小库直接走无缓存路径，避免构建快照索引的固定成本。
@@ -22,12 +22,22 @@ const EMPTY_GROUP_TITLE: &str = "·";
 /// 账户快照、修订号及其验证码缓存
 pub struct Accounts {
     vault: Arc<Vault>,
+    by_id: HashMap<String, usize>,
     revision: u64,
     codes: Codes,
     projection: Arc<OnceLock<ProjectionCache>>,
 }
 
-/// 单行展示数据（验证码按当前快照修订号缓存）
+/// 热路径只生成随时钟变化的内容，身份文字由面板按快照缓存。
+pub struct LiveCode {
+    pub code: Option<String>,
+    pub remaining: i32,
+    pub period: i32,
+    pub pinned: bool,
+}
+
+/// 供完整展示投影与旧版对照测试使用。
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Display {
     pub title: String,
@@ -158,9 +168,23 @@ struct ProjectionCache {
 }
 
 impl Accounts {
+    fn index(vault: &Vault) -> HashMap<String, usize> {
+        let mut by_id = HashMap::with_capacity(vault.tokens.len());
+        for (index, token) in vault.tokens.iter().enumerate() {
+            by_id.entry(token.id.clone()).or_insert(index);
+        }
+        by_id
+    }
+
+    pub fn index_by_id(&self, id: &str) -> Option<usize> {
+        let index = *self.by_id.get(id)?;
+        (self.id(index) == Some(id)).then_some(index)
+    }
+
     /// 从共享快照与修订号构造账户视图
     pub fn from_snapshot(vault: Arc<Vault>, revision: u64) -> Self {
         Self {
+            by_id: Self::index(&vault),
             vault,
             revision,
             codes: Codes::default(),
@@ -183,6 +207,7 @@ impl Accounts {
         if revision <= self.revision {
             return false;
         }
+        self.by_id = Self::index(&vault);
         self.vault = vault;
         self.revision = revision;
         self.codes.clear();
@@ -226,11 +251,7 @@ impl Accounts {
 
     /// 按 ID 返回单条草稿拷贝，不修改快照
     pub fn token(&self, id: &str) -> Option<Token> {
-        self.vault
-            .tokens
-            .iter()
-            .find(|token| token.id == id)
-            .cloned()
+        self.vault.tokens.get(self.index_by_id(id)?).cloned()
     }
 
     /// 按查询词过滤并投影；Account 索引始终指向原数组
@@ -546,25 +567,30 @@ impl Accounts {
     }
 
     /// 读取单行展示数据；越界返回 None，验证码按当前修订号缓存
-    pub fn display(&mut self, index: usize, now: u64) -> Option<Display> {
-        let Self {
-            vault,
-            revision,
-            codes,
-            projection: _,
-        } = self;
-        let token = vault.tokens.get(index)?;
-        let title = title_of(token);
-        let code = codes
-            .code(token, *revision, now)
-            .map(|value| value.to_owned());
-        Some(Display {
-            title,
-            account: token.account.clone(),
-            code,
+    pub fn live_code(&mut self, index: usize, now: u64) -> Option<LiveCode> {
+        let token = self.vault.tokens.get(index)?;
+        Some(LiveCode {
+            code: self
+                .codes
+                .code(token, self.revision, now)
+                .map(str::to_owned),
             remaining: otp::remaining_seconds(token.period, now),
             period: token.period,
             pinned: token.is_pinned,
+        })
+    }
+
+    #[cfg(test)]
+    fn display(&mut self, index: usize, now: u64) -> Option<Display> {
+        let live = self.live_code(index, now)?;
+        let token = self.vault.tokens.get(index)?;
+        Some(Display {
+            title: title_of(token),
+            account: token.account.clone(),
+            code: live.code,
+            remaining: live.remaining,
+            period: live.period,
+            pinned: live.pinned,
         })
     }
 
@@ -574,12 +600,12 @@ impl Accounts {
         index: usize,
         clock: impl FnOnce() -> u64,
         write: impl FnOnce(&str) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<CodeMoment, String> {
         let Self {
             vault,
             revision,
             codes,
-            projection: _,
+            ..
         } = self;
         let token = vault
             .tokens
@@ -595,12 +621,11 @@ impl Accounts {
 
     /// 仅保留可见原数组索引对应账户的缓存
     pub fn retain_codes(&mut self, visible: &HashSet<usize>) {
-        let ids: HashSet<String> = visible
-            .iter()
-            .filter_map(|&index| self.vault.tokens.get(index))
-            .map(|token| token.id.clone())
-            .collect();
-        self.codes.retain(&ids);
+        self.codes.retain(|id| {
+            self.by_id
+                .get(id)
+                .is_some_and(|index| visible.contains(index))
+        });
     }
 
     /// 快照是否为空
@@ -1292,6 +1317,25 @@ mod tests {
     }
 
     #[test]
+    fn stable_id_index_swaps_with_snapshot_and_rechecks_target() {
+        let a = token("a", "A", "one", "", 0, false);
+        let b = token("b", "B", "two", "", 1, false);
+        let mut accounts = make_accounts(vec![a.clone(), b.clone()]);
+        assert_eq!(accounts.index_by_id("a"), Some(0));
+        assert_eq!(accounts.index_by_id("b"), Some(1));
+        assert!(accounts.publish(
+            Arc::new(vault_with(vec![b.clone(), a])),
+            accounts.revision() + 1
+        ));
+        assert_eq!(accounts.index_by_id("a"), Some(1));
+        assert!(accounts.publish(Arc::new(vault_with(vec![b])), accounts.revision() + 1));
+        assert_eq!(accounts.index_by_id("a"), None);
+        assert_eq!(accounts.index_by_id("b"), Some(0));
+        accounts.by_id.insert("a".to_owned(), 0);
+        assert!(accounts.token("a").is_none());
+    }
+
+    #[test]
     fn clear_retain_and_empty_snapshot() {
         let mut accounts = make_accounts(vec![
             token("id-0", "A", "u0", "", 0, false),
@@ -1776,7 +1820,7 @@ mod tests {
             vault,
             revision,
             codes,
-            projection: _,
+            ..
         } = accounts;
         let token = vault.tokens.get(index)?;
         let title = title_of(token);
@@ -2337,6 +2381,77 @@ mod tests {
                 .map(|postings| postings.distinct),
             distinct_before
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_list_hot_path() {
+        use std::hint::black_box;
+        // 不启动窗口，也不读取实际账户。分别比较一次 ID 查询、八行取码与一次可见集合裁剪。
+        let repeat = 500;
+        for count in [20, 200, 1000] {
+            let mut accounts = make_accounts(synthetic_tokens(count));
+            let vault = accounts.snapshot();
+            let last = vault.tokens.last().unwrap().id.as_str();
+            let ids: [&str; 3] = [vault.tokens[0].id.as_str(), last, "not-found"];
+            let linear = |id: &str| vault.tokens.iter().position(|t| t.id == id);
+            for id in ids {
+                assert_eq!(linear(id), accounts.index_by_id(id));
+            }
+            let before = measure_median_ns(repeat, || {
+                ids.map(|id| linear(black_box(id)).unwrap_or(0))
+                    .iter()
+                    .sum()
+            });
+            let after = measure_median_ns(repeat, || {
+                ids.map(|id| accounts.index_by_id(black_box(id)).unwrap_or(0))
+                    .iter()
+                    .sum()
+            });
+            let visible: HashSet<_> = (0..8).collect();
+            for &i in &visible {
+                let old = display_baseline(&mut accounts, i, 90).unwrap();
+                let new = accounts.live_code(i, 90).unwrap();
+                assert_eq!(
+                    (old.code, old.remaining, old.period, old.pinned),
+                    (new.code, new.remaining, new.period, new.pinned)
+                );
+            }
+            let rows_before = measure_median_ns(repeat, || {
+                visible
+                    .iter()
+                    .filter(|&&i| black_box(display_baseline(&mut accounts, i, 90)).is_some())
+                    .count()
+            });
+            let rows_after = measure_median_ns(repeat, || {
+                visible
+                    .iter()
+                    .filter(|&&i| black_box(accounts.live_code(i, 90)).is_some())
+                    .count()
+            });
+            let retain_before = measure_median_ns(repeat, || {
+                let ids: HashSet<_> = visible
+                    .iter()
+                    .map(|&i| vault.tokens[i].id.clone())
+                    .collect();
+                accounts.codes.retain(|id| ids.contains(id));
+                ids.len()
+            });
+            let retain_after = measure_median_ns(repeat, || {
+                accounts.retain_codes(&visible);
+                visible.len()
+            });
+            let per_call = [
+                before,
+                after,
+                rows_before,
+                rows_after,
+                retain_before,
+                retain_after,
+            ]
+            .map(|n| n / repeat as u128);
+            println!("LIST_BENCH n={count} ns=[lookup3 old/new, rows8 old/new, retain8 old/new] {per_call:?}");
+        }
     }
 
     #[test]

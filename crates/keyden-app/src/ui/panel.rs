@@ -6,10 +6,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    div, linear_color_stop, linear_gradient, list, px, rgba, AnyElement, App, Background, Context,
-    CursorStyle, Div, ElementId, Entity, EventEmitter, Focusable, FontWeight, KeyDownEvent,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, Pixels, Point, Render, Stateful,
-    Subscription, Task, Window, WindowAppearance,
+    div, list, px, rgba, AnyElement, App, Background, Context, CursorStyle, Div, ElementId, Entity,
+    EventEmitter, Focusable, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, Stateful, Subscription, Task, Window, WindowAppearance,
 };
 use keyden_core::models::Token;
 use keyden_core::settings::ThemeMode;
@@ -31,14 +30,12 @@ mod copy;
 mod footer;
 mod i18n;
 mod layout;
+mod navigation;
 mod pages;
 mod preferences;
 mod window;
-use copy::{can_copy_row, copy_account_identity, CopyError, CopyState};
-use layout::{
-    bottom_gap_px, item_bottom_gap, row_placements, secondary_text, RowIdentity, RowKind,
-    RowPlacement,
-};
+use copy::{CopyState, Response};
+use layout::{bottom_gap_px, item_bottom_gap, row_placements, RowIdentity, RowKind, RowPlacement};
 use pages::{Pages, Route};
 pub(crate) use preferences::{minimum_logical_size, preferred_logical_size};
 pub(crate) use window::WindowNotice;
@@ -68,13 +65,11 @@ const HEADER_PADDING_X: f32 = 12.;
 /// 搜索框高度。
 const SEARCH_HEIGHT: f32 = 36.;
 /// 搜索框圆角。
-const SEARCH_RADIUS: f32 = 12.;
+const SEARCH_RADIUS: f32 = 10.;
 /// 空状态主操作按钮高度。
-const EMPTY_ACTION_HEIGHT: f32 = 32.;
+const EMPTY_ACTION_HEIGHT: f32 = 36.;
 /// 列表预取（上下各约一行）的绘制范围。
 const LIST_OVERDRAW: f32 = 80.;
-/// 未测量元素的估计高度。实际布局后由各行高度替代。
-const ITEM_ESTIMATE: f32 = 68.;
 /// 每次显示后的失焦宽限毫秒数。
 const BLUR_GRACE_MS: u64 = 600;
 /// 失焦复查的最小延迟毫秒数。
@@ -90,7 +85,8 @@ const PLACEHOLDER_SEARCH: &str = "搜索账户";
 /// 复制成功提示（用于复制链接/命令等文本动作）。
 const MSG_COPIED: &str = "已复制";
 /// 复制失败固定错误。
-const MSG_COPY_FAILED: &str = "复制失败";
+const MSG_COPY_FAILED: &str = "复制失败，请重试";
+const MSG_ACCOUNT_CHANGED: &str = "账户已变化，请重新选择";
 /// 拖动预览文案。
 const MSG_DRAG_MOVE: &str = "移动账户";
 /// 密钥重复固定错误。
@@ -143,6 +139,7 @@ enum ToastKind {
     Info,
     /// 成功反馈。
     Success,
+    Warning,
     /// 失败反馈。
     Error,
 }
@@ -184,6 +181,7 @@ struct DeleteConfirm {
 /// 单个编辑弹层及其事件订阅；target 为 None 表示新建。
 struct EditorSession {
     editor: Entity<Editor>,
+    return_focus: Option<gpui::FocusHandle>,
     target: Option<String>,
     revision: u64,
     _subscriptions: [Subscription; 2],
@@ -273,8 +271,13 @@ pub struct Panel {
     search_collapsed: HashSet<String>,
     /// 已排序投影对应的修订号。None 表示下次绘制或 Enter 前需更新。
     projection_revision: Option<u64>,
-    /// 投影变化时一次计算的首个可见账户索引，Enter 复制与底栏提示共用。
-    first_account: Option<usize>,
+    nav: navigation::Navigation,
+    pressed: Option<(u64, usize, usize)>,
+    compact: bool,
+    confirm_focus: [gpui::FocusHandle; 2],
+    menu_focus: [gpui::FocusHandle; 8],
+    footer_focus: [gpui::FocusHandle; 4],
+    wait_focus: gpui::FocusHandle,
     items: Vec<Item>,
     empty_library: bool,
     no_results: bool,
@@ -317,6 +320,7 @@ pub struct Panel {
     toast: Option<Toast>,
     feedback_generation: u64,
     tick_task: Option<Task<()>>,
+    idle_task: Option<Task<()>>,
     blur_task: Option<Task<()>>,
     feedback_task: Option<Task<()>>,
     /// 上一帧或本帧列表实际绘制过的账户索引，用于裁剪验证码缓存。
@@ -363,11 +367,21 @@ impl Panel {
                 cx,
             );
             input.set_colors(dark, material.high_contrast.map(|t| (t.text, t.accent)));
+            input.set_font_size(theme::font_px(cfg.font_scale));
             input
         });
 
         let query = String::new();
-        let grouped = true;
+        #[cfg(not(feature = "migration-fixture"))]
+        let (grouped, compact) = (true, false);
+        #[cfg(feature = "migration-fixture")]
+        let (grouped, compact) = match std::env::var("KEYDEN_FIXTURE_VIEW").as_deref() {
+            Ok("flat-compact") => (false, true),
+            Ok("flat-standard") => (false, false),
+            Ok("grouped-compact") => (true, true),
+            Ok("grouped-standard") | Err(_) => (true, false),
+            _ => panic!("未知的隔离列表视图"),
+        };
         let by_name = cfg.sort_mode == "name";
         let collapsed = prefs.collapsed().clone();
         let search_collapsed = HashSet::new();
@@ -386,24 +400,20 @@ impl Panel {
                 .get(index)
                 .is_some_and(|identity| identity.pinned)
         });
-        let first_account = first_account_index(&items);
+        let nav = navigation::Navigation::initial(&accounts, &items);
         let empty_library = accounts.is_empty();
         let no_results = !empty_library && items.is_empty();
         let list_state = ListState::new(items.len(), ListAlignment::Top, px(LIST_OVERDRAW))
-            .with_uniform_item_height(px(ITEM_ESTIMATE));
+            .with_uniform_item_height(px(token_row::row_height(
+                theme::font_px(cfg.font_scale) as f32,
+                compact,
+            )));
 
         // 输入框任何通知都先比较文本，只有文本变化才重建投影，避免光标移动触发重建。
         let input_observation = cx.observe(&search, |this, input, cx| {
             this.on_search_input_activity(cx);
-            let text = input.read(cx).text();
-            if text != this.query {
-                this.query.clear();
-                this.query.push_str(text);
-                // 关键词变化后，新匹配结果回到默认临时展开状态。
-                this.search_collapsed.clear();
-                // 同一帧内的连续输入只按最终文本重建一次列表。
-                this.projection_revision = None;
-                this.first_account = None;
+            if input.read(cx).text() != this.query {
+                this.sync_query(&input.read(cx).text().to_owned(), cx);
             }
         });
         // 图钉事件真实订阅并保存在实体中；只转发运行时动作，不直接改层级。
@@ -465,7 +475,13 @@ impl Panel {
             collapsed,
             search_collapsed,
             projection_revision: Some(revision),
-            first_account,
+            nav,
+            pressed: None,
+            compact,
+            confirm_focus: std::array::from_fn(|_| cx.focus_handle()),
+            menu_focus: std::array::from_fn(|_| cx.focus_handle()),
+            footer_focus: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
+            wait_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             items,
             empty_library,
             no_results,
@@ -500,6 +516,7 @@ impl Panel {
             toast: None,
             feedback_generation: 0,
             tick_task: None,
+            idle_task: None,
             blur_task: None,
             feedback_task: None,
             rendered: HashSet::new(),
@@ -581,10 +598,33 @@ impl Panel {
                     self.show_feedback("未新增账户", ToastKind::Info, cx);
                     return;
                 }
+                let old_len = self.accounts.snapshot().tokens.len();
                 if self
                     .accounts
                     .publish(snapshot.vault.clone(), snapshot.revision)
                 {
+                    if let Some(page) = &self.pages.settings {
+                        page.update(cx, |page, cx| {
+                            page.vault_changed(snapshot.vault.clone(), cx)
+                        });
+                    }
+                    if let Some(target) = self
+                        .editor
+                        .as_ref()
+                        .and_then(|editor| editor.target.as_ref())
+                    {
+                        self.nav.edited = Some(target.clone());
+                    } else if batch.is_some() || self.editor.is_some() {
+                        // stage_batch 仅按提交顺序追加成功项，保留多次提交的 ID 至返回列表。
+                        self.nav.added.extend(
+                            snapshot
+                                .vault
+                                .tokens
+                                .iter()
+                                .skip(old_len)
+                                .map(|token| token.id.clone()),
+                        );
+                    }
                     self.remote_write = false;
                     self.cloud
                         .update(cx, |sync, cx| sync.saved(snapshot, schedule_push, cx));
@@ -592,9 +632,6 @@ impl Panel {
                     let editor_closed = self.editor.take().is_some();
                     if editor_closed && self.pages.add.is_some() {
                         self.pages.pending = Some(Route::List);
-                    }
-                    if !schedule_push && self.pages.settings.is_some() {
-                        self.pages.pending = Some(Route::Settings(1));
                     }
                     let confirm_closed = self.delete_confirm.take().is_some();
                     if editor_closed || confirm_closed {
@@ -605,7 +642,6 @@ impl Panel {
                         self.rebuild_projection(cx);
                     } else {
                         self.projection_revision = None;
-                        self.first_account = None;
                         self.copy.clear();
                         self.copy_task = None;
                     }
@@ -676,6 +712,7 @@ impl Panel {
     }
 
     fn update_projection(&mut self) {
+        let previous_top = self.list_state.logical_scroll_top();
         let items = {
             let collapsed =
                 effective_collapsed(&self.query, &self.collapsed, &self.search_collapsed);
@@ -686,7 +723,6 @@ impl Panel {
         // 现有投影有匹配时至少保留 Header 或 Account，空投影即无结果。
         let no_results = !empty_library && items.is_empty();
         let count = items.len();
-        self.first_account = first_account_index(&items);
         self.sync_identities();
         let placements = row_placements(&items, |index| {
             self.identities
@@ -704,8 +740,10 @@ impl Panel {
             self.copy_task = None;
         }
         self.list_state
-            .reset_with_uniform_height(count, px(ITEM_ESTIMATE));
+            .reset_with_uniform_height(count, px(self.account_height()));
+        self.remap_selection(previous_top);
         self.rendered.clear();
+        self.accounts.clear_codes();
     }
 
     /// 快照修订号变化时一次构建只读行身份元数据；不在每帧遍历全库。
@@ -727,13 +765,9 @@ impl Panel {
     fn refresh_for_display(&mut self, cx: &mut Context<Self>) {
         if projection_stamp_stale(self.projection_revision, self.accounts.revision()) {
             self.rebuild_projection(cx);
-        } else {
-            self.list_state.scroll_to(gpui::ListOffset {
-                item_ix: 0,
-                offset_in_item: px(0.),
-            });
-            self.rendered.clear();
         }
+        self.restore_position();
+        self.rendered.clear();
     }
 
     /// 控制面板显示状态：显示时清缓存、重读并恢复聚焦；隐藏时释放任务与验证码并暂停编辑器。
@@ -751,6 +785,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         self.visibility_generation = self.visibility_generation.wrapping_add(1);
+        self.idle_task = None;
         let editor = self.editor.as_ref().map(|session| session.editor.clone());
         if visible {
             self.visible = true;
@@ -797,6 +832,14 @@ impl Panel {
             cx.notify();
         } else {
             self.visible = false;
+            self.pressed = None;
+            if let Some(add) = &self.pages.add {
+                add.update(cx, |page, _| page.cancel_scan());
+            }
+            if self.window_pinned && self.pages.on_list() {
+                self.remember_position();
+            }
+            self.stop_row_feedback();
             self.search_copy_suppressed = false;
             self.shown_at = None;
             self.tick_task = None;
@@ -828,12 +871,13 @@ impl Panel {
                 search.update(cx, |input, cx| input.clear(cx));
                 if had_search {
                     self.projection_revision = None;
-                    self.first_account = None;
                 }
+                self.reset_top();
             }
             if let Some(editor) = editor {
                 editor.update(cx, |editor, cx| editor.set_visible(false, cx));
             }
+            self.schedule_idle_trim(cx);
             self.sync_window_protection(window, cx);
             cx.notify();
         }
@@ -952,6 +996,8 @@ impl Panel {
         let theme = self.theme;
         let dark = self.dark;
         let high_contrast = self.high_contrast;
+        self.stop_row_feedback();
+        let return_focus = window.focused(cx);
         let editor = cx.new(|cx| {
             Editor::new(
                 source.as_ref(),
@@ -959,6 +1005,7 @@ impl Panel {
                 dark,
                 high_contrast,
                 self.zh,
+                self.font_size(),
                 window,
                 cx,
             )
@@ -975,6 +1022,7 @@ impl Panel {
         });
         self.editor = Some(EditorSession {
             editor,
+            return_focus,
             target: id,
             revision,
             _subscriptions: [subscription, observation],
@@ -994,9 +1042,12 @@ impl Panel {
                 if self.saving {
                     return;
                 }
-                if self.editor.take().is_some() {
+                if let Some(session) = self.editor.take() {
                     if let Some(page) = &self.pages.add {
                         page.update(cx, |add, cx| add.focus_paste(window, cx));
+                        if let Some(focus) = session.return_focus {
+                            window.focus(&focus, cx);
+                        }
                     } else {
                         self.focus_search(window, cx);
                     }
@@ -1078,8 +1129,9 @@ impl Panel {
                 }
             }
             MenuAction::CopyCode => {
-                self.copy_account_by_id(&id, cx);
+                self.copy_account_by_id(&id, revision, cx);
             }
+            MenuAction::Wait => self.start_wait(&id, cx),
             MenuAction::CopyLink => {
                 let text = token.otpauth_url();
                 self.copy_text(&text, cx);
@@ -1092,12 +1144,20 @@ impl Panel {
                 self.start_qr_download(token, cx);
             }
             MenuAction::Delete => {
-                let display_name = token.display_name();
+                self.stop_row_feedback();
+                let display_name = layout::secondary_text(
+                    Some(&RowIdentity::from_token(&token)),
+                    &token.display_name(),
+                    None,
+                );
                 self.delete_confirm = Some(DeleteConfirm {
                     id,
                     revision,
                     display_name,
                 });
+                window.focus(&self.confirm_focus[0], cx);
+                cx.notify();
+                return;
             }
             MenuAction::Dismiss => return,
         }
@@ -1135,10 +1195,8 @@ impl Panel {
 
     /// 写入纯文本剪贴板；仅在 arboard 成功后显示成功提示，失败显示固定错误。
     fn copy_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let result: Result<(), String> = (|| -> Result<(), String> {
-            let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
-            clipboard.set_text(text).map_err(|error| error.to_string())
-        })();
+        self.stop_row_feedback();
+        let result = copy::write_clipboard(text);
         match result {
             Ok(()) => self.show_feedback(MSG_COPIED, ToastKind::Success, cx),
             Err(_) => self.show_feedback(MSG_COPY_FAILED, ToastKind::Error, cx),
@@ -1196,6 +1254,8 @@ impl Panel {
             token.is_pinned,
             self.zh,
             self.theme,
+            self.font_size() as f32 / 13.,
+            &self.menu_focus,
             move |action, window, cx| {
                 let _ = weak.update(cx, |panel, cx| panel.on_menu_action(action, window, cx));
             },
@@ -1214,6 +1274,8 @@ impl Panel {
             self.localize(CONFIRM_DELETE_CANCEL).to_owned(),
             self.theme,
             self.saving,
+            self.font_size() as f32 / 13.,
+            &self.confirm_focus,
             move |ok, window, cx| {
                 let _ = weak.update(cx, |panel, cx| panel.on_confirm_delete(ok, window, cx));
             },
@@ -1260,6 +1322,7 @@ impl Panel {
                         return false;
                     }
                     panel.now = keyden_core::unix_now();
+                    panel.copy.tick(panel.now);
                     cx.notify();
                     true
                 });
@@ -1334,12 +1397,19 @@ impl Panel {
     }
 
     /// 切换分组菜单；点击分组按钮打开或收起，打开时关闭账户右键菜单。
-    fn toggle_group_menu(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    fn toggle_group_menu(
+        &mut self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.group_menu_anchor.take().is_some() {
             cx.notify();
             return;
         }
         self.context_menu = None;
+        self.nav.detail = None;
+        window.focus(&self.menu_focus[0], cx);
         self.group_menu_anchor = Some(anchor);
         cx.notify();
     }
@@ -1354,7 +1424,6 @@ impl Panel {
         self.rebuild_projection(cx);
     }
 
-    /// 分组菜单动作：先关闭菜单再执行视图或批量折叠；Dismiss 只关闭并还焦搜索。
     fn on_group_menu_action(
         &mut self,
         action: GroupMenuAction,
@@ -1363,26 +1432,13 @@ impl Panel {
     ) {
         self.group_menu_anchor = None;
         match action {
-            GroupMenuAction::Dismiss => {
-                self.focus_search(window, cx);
-            }
-            GroupMenuAction::Grouped => {
-                self.set_grouped(true, cx);
-                self.focus_search(window, cx);
-            }
-            GroupMenuAction::Flat => {
-                self.set_grouped(false, cx);
-                self.focus_search(window, cx);
-            }
-            GroupMenuAction::ExpandAll => {
-                self.expand_all(cx);
-                self.focus_search(window, cx);
-            }
-            GroupMenuAction::CollapseAll => {
-                self.collapse_all(cx);
-                self.focus_search(window, cx);
-            }
+            GroupMenuAction::Dismiss => {}
+            GroupMenuAction::Grouped => self.set_grouped(true, cx),
+            GroupMenuAction::Flat => self.set_grouped(false, cx),
+            GroupMenuAction::ExpandAll => self.expand_all(cx),
+            GroupMenuAction::CollapseAll => self.collapse_all(cx),
         }
+        window.focus(&self.footer_focus[2], cx);
         cx.notify();
     }
 
@@ -1397,6 +1453,8 @@ impl Panel {
             has_group_headers(&self.items),
             self.zh,
             self.theme,
+            self.font_size() as f32 / 13.,
+            &self.menu_focus,
             move |action, window, cx| {
                 let _ = weak.update(cx, |panel, cx| {
                     panel.on_group_menu_action(action, window, cx)
@@ -1475,104 +1533,132 @@ impl Panel {
         self.rebuild_projection(cx);
     }
 
-    /// 当前投影中的首个账户索引；与底栏提示共用投影时缓存的结果。
-    fn first_visible_account(&self) -> Option<usize> {
-        self.first_account
-    }
-
-    /// 按稳定账户身份复制实时验证码；成功只记录一次性对勾，失败保留读码并显示固定错误。
-    fn copy_account_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !can_copy_row(
-            self.overlay_open(),
-            self.search.read(cx).composing(),
-            self.saving,
-        ) || cx.has_active_drag()
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible
+            || !window.is_window_active()
+            || !self.pages.on_list()
+            || self.menu_open
+            || self.editor.is_some()
+            || self.pages.busy(cx)
+            || cx.has_active_drag()
+            || self.search.read(cx).composing()
+            || self.search.read(cx).interaction_guard(window).dragging
         {
             return;
         }
-        let result = copy_account_identity(&mut self.accounts, id, keyden_core::unix_now, |text| {
-            let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
-            clipboard.set_text(text).map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(()) => {
-                self.now = keyden_core::unix_now();
-                let revision = self.accounts.revision();
-                let generation = self.copy.begin(id, revision);
-                let task = cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(layout::COPY_CHECK_MS))
-                        .await;
-                    let _ = this.update(cx, |panel, cx| {
-                        if panel.copy.expire(generation) {
-                            cx.notify();
-                        }
-                    });
-                });
-                self.copy_task = Some(task);
-                cx.notify();
-            }
-            Err(CopyError::Stale) => {
-                self.show_feedback(MSG_STALE, ToastKind::Error, cx);
-            }
-            Err(CopyError::WriteFailed) => {
-                self.show_feedback(MSG_COPY_FAILED, ToastKind::Error, cx);
-            }
-        }
-    }
-
-    /// 根键处理：Esc 依次交给删除确认、菜单、输入法组合与列表根层收起；
-    /// 弹层/保存/输入法组合期间禁止 Enter 复制。
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if event.is_held && !matches!(key, "up" | "down") {
             return;
         }
-        if event.keystroke.key.as_str() == "c" && event.keystroke.modifiers.control {
-            self.on_search_copy_shortcut(window, cx);
+        if self.saving {
+            return;
         }
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                if self.delete_confirm.is_some() {
-                    // 删除确认优先响应 Esc；保存中仅拦截按键，不关闭也不写入。
-                    cx.stop_propagation();
-                    if !self.saving {
-                        self.on_confirm_delete(false, window, cx);
+        if self.overlay_open() {
+            let handles: &[gpui::FocusHandle] = if self.delete_confirm.is_some() {
+                &self.confirm_focus
+            } else if self.context_menu.is_some() {
+                &self.menu_focus
+            } else if has_group_headers(&self.items) {
+                &self.menu_focus[..4]
+            } else {
+                &self.menu_focus[..2]
+            };
+            match key {
+                "escape" => {
+                    self.context_menu = None;
+                    self.delete_confirm = None;
+                    if self.group_menu_anchor.take().is_some() {
+                        window.focus(&self.footer_focus[2], cx);
+                        cx.notify();
+                    } else {
+                        self.focus_search(window, cx);
                     }
-                } else if self.context_menu.take().is_some() {
-                    cx.stop_propagation();
-                    self.focus_search(window, cx);
+                }
+                "tab" | "down" | "up" => {
+                    let i = handles
+                        .iter()
+                        .position(|f| f.is_focused(window))
+                        .unwrap_or(0);
+                    let backward = key == "up" || key == "tab" && mods.shift;
+                    let next = if backward {
+                        i + handles.len() - 1
+                    } else {
+                        i + 1
+                    };
+                    window.focus(&handles[next % handles.len()], cx);
                     cx.notify();
-                } else if self.group_menu_anchor.take().is_some() {
-                    cx.stop_propagation();
-                    self.focus_search(window, cx);
-                    cx.notify();
-                } else if self.search.read(cx).composing() {
-                    // 输入法候选优先，不触发窗口收起。
+                }
+                _ => return, // Enter/Space 由 GPUI 在聚焦控件上派发一次 click。
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "tab" {
+            if mods.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if mods.control && !mods.shift && !mods.alt && !mods.platform {
+            match key {
+                "c" => {
+                    self.on_search_copy_shortcut(window, cx);
                     return;
-                } else if self.visible
-                    && self.editor.is_none()
-                    && self.pages.on_list()
-                    && !self.pages.dialog
-                {
-                    // 列表根层显式收起统一走既有 Action::Hide。
-                    cx.stop_propagation();
+                }
+                "f" => {
+                    self.focus_search(window, cx);
+                    self.search
+                        .update(cx, |input, cx| input.select_content(window, cx));
+                    self.show_detail(cx);
+                }
+                "n" => self.navigate(Route::Add, window, cx),
+                "," | "comma" => self.navigate(Route::Settings(0), window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if mods.modified() {
+            return;
+        }
+        match key {
+            "escape" => {
+                if self.copy.waiting() {
+                    self.cancel_wait();
+                    cx.notify();
+                } else {
                     let _ = self.tx.try_send(Action::Hide);
                 }
             }
-            "enter" => {
+            "up" | "down" | "enter"
+                if key != "enter" || self.search.read(cx).focus_handle(cx).is_focused(window) =>
+            {
                 if !enter_to_copy(self.overlay_open(), self.search.read(cx).composing()) {
                     return;
                 }
-                // Enter 可能早于下一帧，禁止复制上一组查询结果。
+                let search = self.search.read(cx);
+                if search.text() != self.query {
+                    self.sync_query(&search.text().to_owned(), cx);
+                }
                 self.ensure_projection();
-                if let Some(index) = self.first_visible_account() {
-                    if let Some(id) = self.accounts.id(index).map(str::to_owned) {
-                        self.copy_account_by_id(&id, cx);
+                self.sync_scroll(window);
+                if key == "enter" {
+                    if let Some(id) = self.nav.id().map(str::to_owned) {
+                        self.copy_account_by_id(&id, self.accounts.revision(), cx);
                     }
+                } else {
+                    self.focus_search(window, cx);
+                    self.move_selection(key == "up", cx);
                 }
             }
-            _ => {}
+            _ => return,
         }
+        cx.stop_propagation();
     }
 
     /// 展示底部短提示，并安排两秒后清理；旧提示任务在新提示出现时取消。
@@ -1646,15 +1732,20 @@ impl Panel {
         } else {
             title
         };
-        let base = theme::font_px(self.prefs.settings().font_scale) as f32;
+        let base = layout::group_font_size(self.font_size() as f32, self.compact);
         let summary = layout::group_count_text(count);
-        let gap = bottom_gap_px(item_bottom_gap(&self.items, &self.placements, list_index));
+        let gap = bottom_gap_px(
+            item_bottom_gap(&self.items, &self.placements, list_index),
+            self.compact,
+        );
         let opacity = transition_opacity_for_header(self.transition_frame.as_ref(), &key);
         let mut inner = div()
             .id(ElementId::NamedInteger(
                 "group-header".into(),
                 list_index as u64,
             ))
+            .tab_index(0)
+            .focus_visible(|s| s.border_2().border_color(rgba(self.theme.accent)))
             .h(px(layout::GROUP_HEADER_HEIGHT))
             .w_full()
             .flex()
@@ -1668,8 +1759,11 @@ impl Panel {
             .cursor(CursorStyle::PointingHand)
             .hover(move |style| style.bg(hover_bg))
             .active(move |style| style.bg(active_bg))
-            .on_click(cx.listener(move |this, _, _window, cx| {
+            .on_click(cx.listener(move |this, event, window, cx| {
                 this.toggle_group(&key, cx);
+                if !matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                    this.focus_search(window, cx);
+                }
             }))
             .child(
                 div()
@@ -1722,7 +1816,7 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(display) = self.accounts.display(account_index, now) else {
+        let Some(display) = self.accounts.live_code(account_index, now) else {
             return div().into_any();
         };
         // 记录本帧实际绘制的账户索引，供下一帧裁剪缓存。
@@ -1745,19 +1839,23 @@ impl Panel {
             },
             RowKind::CrossSource => None,
         };
-        let secondary = secondary_text(
-            self.identities.get(account_index),
-            &display.title,
-            provider_title,
-        );
         let revision = self.accounts.revision();
-        let account_id = self.accounts.id(account_index).map(str::to_owned);
-        let copied = account_id
-            .as_deref()
-            .is_some_and(|id| self.copy.matches(id, revision));
+        let account_id = self.accounts.id(account_index);
+        let copied = account_id.is_some_and(|id| self.copy.matches(id, revision));
+        let selected = self.nav.row() == Some(list_index);
         let data = Row {
-            title: display.title,
-            secondary,
+            identity: self.identities[account_index].presentation(provider_title),
+            compact: self.compact,
+            selected,
+            highlighted: selected
+                && (self.nav.highlight.is_some()
+                    || self
+                        .copy
+                        .current()
+                        .is_some_and(|v| v.response == Response::Ready)),
+            show_identity: selected && self.nav.detail.is_some() && !self.overlay_open(),
+            detail_above: selected && self.nav.detail.is_some() && self.detail_above(list_index),
+            width: (window.viewport_size().width.as_f32() - 2. - 2. * HEADER_PADDING_X).max(0.),
             code: display.code,
             remaining: display.remaining,
             period: display.period,
@@ -1780,42 +1878,72 @@ impl Panel {
             cx,
             account_index,
         );
-        let gap = bottom_gap_px(item_bottom_gap(&self.items, &self.placements, list_index));
+        let gap = bottom_gap_px(
+            item_bottom_gap(&self.items, &self.placements, list_index),
+            self.compact,
+        );
         let opacity =
             transition_opacity_for_row(self.transition_frame.as_ref(), &placement, &self.items);
-        let click_id = account_id.clone();
-        let menu_id = account_id.clone();
+
         let mut container = div()
             .id(ElementId::NamedInteger(
                 "account-row".into(),
                 account_index as u64,
             ))
             .w_full()
-            .pb(px(gap))
             .opacity(opacity)
             .cursor(CursorStyle::PointingHand)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if let Some(id) = click_id.as_deref() {
-                    this.copy_account_by_id(id, cx);
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.pressed = Some((revision, account_index, list_index));
+                    if this.nav.detail.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let pressed = this.pressed.take();
+                if pressed.is_some_and(|(rev, _, _)| rev != this.accounts.revision())
+                    || revision != this.accounts.revision()
+                {
+                    this.stop_row_feedback();
+                    this.show_feedback(MSG_ACCOUNT_CHANGED, ToastKind::Error, cx);
+                    return;
+                }
+                let hit = Some((revision, account_index, list_index));
+                if pressed != hit
+                    || this.items.get(list_index) != Some(&Item::Account(account_index))
+                {
+                    return;
+                }
+                if let Some(id) = this.accounts.id(account_index).map(str::to_owned) {
+                    this.select_row(Some(list_index));
+                    this.focus_search(window, cx);
+                    this.copy_account_by_id(&id, revision, cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if !can_open_context_menu(this.editor.is_some(), this.saving) {
+                    if !can_open_context_menu(this.editor.is_some(), this.saving)
+                        || this.accounts.revision() != revision
+                        || this.search.read(cx).composing()
+                    {
                         return;
                     }
-                    let Some(id) = menu_id.clone() else {
+                    let Some(id) = this.accounts.id(account_index).map(str::to_owned) else {
                         return;
                     };
-                    if this.accounts.token(&id).is_none() {
-                        return;
-                    }
+                    this.pressed = None;
+                    this.select_row(Some(list_index));
+                    this.nav.detail = None;
                     this.group_menu_anchor = None;
+                    window.focus(&this.menu_focus[0], cx);
                     this.context_menu = Some(AccountMenu {
                         id,
-                        revision: this.accounts.revision(),
+                        revision,
                         anchor: event.position,
                     });
                     cx.notify();
@@ -1823,7 +1951,7 @@ impl Panel {
             );
         // 仅手动排序且无弹层时启用原生拖拽；负载只携带投影行号、源 ID 与修订号。
         if !self.by_name && !self.overlay_open() {
-            if let Some(id) = account_id {
+            if let Some(id) = account_id.map(str::to_owned) {
                 let payload = DragPayload {
                     row: list_index,
                     id,
@@ -1845,7 +1973,11 @@ impl Panel {
                     );
             }
         }
-        container.child(row).into_any()
+        div()
+            .w_full()
+            .pb(px(gap))
+            .child(container.child(row))
+            .into_any()
     }
 
     /// 固定头部：顶部独占搜索框；清空图标输入后出现，仅搜索框周围空白可移动窗口。
@@ -1899,12 +2031,15 @@ impl Panel {
             let dark = self.dark;
             let high_contrast = self.high_contrast;
             let hint = self.localize("清除搜索").to_owned();
+            let base_size = self.font_size() as f32;
             search_box = search_box.child(
                 div()
                     .id("search-clear")
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_2().border_color(rgba(theme.accent)))
                     .occlude()
                     .flex_none()
-                    .size(px(24.))
+                    .size(px(32.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1914,7 +2049,14 @@ impl Panel {
                     .active(move |style| style.bg(active_bg))
                     .tooltip_show_delay(Duration::from_millis(500))
                     .tooltip(move |_window, cx| {
-                        overlays::tooltip_view(hint.clone(), theme, dark, high_contrast, cx)
+                        overlays::tooltip_view(
+                            hint.clone(),
+                            theme,
+                            dark,
+                            high_contrast,
+                            base_size,
+                            cx,
+                        )
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_search(window, cx);
@@ -1958,6 +2100,17 @@ impl Panel {
         action: Option<(&'static str, EmptyAction)>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let scale = self.font_size() as f32 / 13.;
+        let accent = if self.high_contrast {
+            self.theme.text
+        } else {
+            self.theme.accent
+        };
+        let glyph = if self.empty_library {
+            "\u{e72e}"
+        } else {
+            ICON_SEARCH
+        };
         let mut container = div()
             .flex_1()
             .min_h_0()
@@ -1966,11 +2119,38 @@ impl Panel {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(6.))
+            .gap(px(8. * scale))
             .px(px(24.))
             .child(
                 div()
-                    .text_size(px(14.))
+                    .flex_none()
+                    .size(px(54. * scale))
+                    .rounded(px(16. * scale))
+                    .mb(px(5. * scale))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(if self.high_contrast {
+                        self.theme.card
+                    } else {
+                        theme::mix(self.theme.panel, accent, 0.10)
+                    }))
+                    .when(self.high_contrast, |tile| {
+                        tile.border_1().border_color(rgba(accent))
+                    })
+                    .child(
+                        div()
+                            .font_family(ICON_FONT)
+                            .text_color(rgba(accent))
+                            .text_size(px(25. * scale))
+                            .line_height(px(28. * scale))
+                            .child(glyph),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(16. * scale))
+                    .line_height(px(23. * scale))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgba(self.theme.text))
                     .text_center()
@@ -1978,7 +2158,7 @@ impl Panel {
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(12. * scale))
                     .text_color(rgba(self.muted_color()))
                     .text_center()
                     .child(hint),
@@ -1991,8 +2171,8 @@ impl Panel {
                     let button = div()
                         .id("empty-add-button")
                         .occlude()
-                        .h(px(EMPTY_ACTION_HEIGHT))
-                        .px(px(14.))
+                        .h(px(EMPTY_ACTION_HEIGHT * scale.max(1.)))
+                        .px(px(18. * scale))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -2001,7 +2181,7 @@ impl Panel {
                         .rounded(px(8.))
                         .bg(background)
                         .font_family(FONT_FAMILY)
-                        .text_size(px(12.))
+                        .text_size(px(12. * scale))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgba(foreground))
                         .cursor(CursorStyle::PointingHand)
@@ -2012,7 +2192,7 @@ impl Panel {
                             div()
                                 .flex_none()
                                 .font_family(ICON_FONT)
-                                .text_size(px(12.))
+                                .text_size(px(12. * scale))
                                 .child(ICON_ADD),
                         )
                         .child(label);
@@ -2037,7 +2217,7 @@ impl Panel {
                     let button = div()
                         .id("empty-clear-button")
                         .occlude()
-                        .h(px(EMPTY_ACTION_HEIGHT))
+                        .h(px(EMPTY_ACTION_HEIGHT * scale.max(1.)))
                         .px(px(12.))
                         .flex()
                         .flex_row()
@@ -2048,7 +2228,7 @@ impl Panel {
                         .border_1()
                         .border_color(rgba(border))
                         .font_family(FONT_FAMILY)
-                        .text_size(px(12.))
+                        .text_size(px(12. * scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgba(self.theme.text))
                         .cursor(CursorStyle::PointingHand)
@@ -2069,22 +2249,19 @@ impl Panel {
                     button
                 }
             };
-            container = container.child(div().mt(px(6.)).child(button));
+            container = container.child(
+                div().mt(px(6.)).child(
+                    button
+                        .tab_index(0)
+                        .focus_visible(|s| s.border_2().border_color(rgba(self.theme.text))),
+                ),
+            );
         }
         container
     }
 
-    /// 添加按钮的渐变/高对比背景。
     fn accent_background(&self) -> Background {
-        if self.high_contrast {
-            Background::from(rgba(self.theme.accent))
-        } else {
-            linear_gradient(
-                135.,
-                linear_color_stop(rgba(0x5856d6ff), 0.0),
-                linear_color_stop(rgba(0x9063f5ff), 1.0),
-            )
-        }
+        Background::from(rgba(theme::filled_accent(self.theme, self.dark)))
     }
 
     /// 添加按钮前景色；高对比度沿用系统配色的对比关系。
@@ -2146,20 +2323,9 @@ impl Panel {
         }
         match kind {
             ToastKind::Info => self.theme.text,
-            ToastKind::Success => {
-                if self.dark {
-                    0x55dd94ff
-                } else {
-                    0x137a42ff
-                }
-            }
-            ToastKind::Error => {
-                if self.dark {
-                    0xff908cff
-                } else {
-                    0xb42318ff
-                }
-            }
+            ToastKind::Success => theme::success_color(self.dark),
+            ToastKind::Error => theme::danger_color(self.dark),
+            ToastKind::Warning => theme::warning_color(self.dark),
         }
     }
 }
@@ -2186,7 +2352,12 @@ impl Render for Panel {
             return view;
         }
         self.ensure_projection();
+        self.sync_scroll(window);
+        self.locate_saved(cx);
         self.update_transition_frame(window);
+        if !self.copy.waiting() && self.wait_focus.is_focused(window) && !self.overlay_open() {
+            self.focus_search_pending = true;
+        }
         // 提交成功关闭弹层后无窗口引用，延后一帧将焦点还回搜索框。
         if self.focus_search_pending {
             self.focus_search_pending = false;
@@ -2195,8 +2366,8 @@ impl Render for Panel {
             });
         }
         // 每帧先按上一帧实际绘制集合裁剪验证码缓存，只保留可见与小范围预取。
-        let retained = std::mem::take(&mut self.rendered);
-        self.accounts.retain_codes(&retained);
+        self.accounts.retain_codes(&self.rendered);
+        self.rendered.clear();
 
         let now = self.now;
         let theme = self.theme;
@@ -2237,7 +2408,7 @@ impl Render for Panel {
                         panel.list_state = panel
                             .list_state
                             .clone()
-                            .with_uniform_item_height(px(ITEM_ESTIMATE));
+                            .with_uniform_item_height(px(panel.account_height()));
                         cx.notify();
                     } else if panel.measured_width == Some(width) {
                         panel.measured_width = None;
@@ -2262,7 +2433,8 @@ impl Render for Panel {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px(px(layout::LIST_PADDING_X)),
+                    .pl(px(layout::LIST_PADDING_X))
+                    .pr(px(layout::LIST_PADDING_X - 6.)),
                 )
                 .child(
                     super::scrollbar::scrollbar(
@@ -2299,6 +2471,13 @@ impl Render for Panel {
             .border_color(rgba(border))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key_down))
+            .when(self.nav.detail.is_some(), |root| {
+                root.on_mouse_move(cx.listener(|this, _, _, cx| {
+                    if this.nav.detail.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+            })
             .child(header);
         root = root.child(body).child(footer);
         if let Some(group_menu_layer) = group_menu_layer {
@@ -2442,7 +2621,7 @@ fn search_focus_border_color(
         return if dark { 0xa4a2ffff } else { theme.accent };
     }
     let strong = if dark { 0xa4a2ffff } else { theme.accent };
-    theme::mix(theme.panel | 0xff, strong, if dark { 0.50 } else { 0.40 })
+    theme::mix(theme.panel | 0xff, strong, if dark { 0.80 } else { 0.90 })
 }
 
 /// 分组标题字色：比正文稍柔和，保持可读对比；高对比度使用系统文字色。
@@ -2516,7 +2695,8 @@ fn has_group_headers(items: &[Item]) -> bool {
     matches!(items.first(), Some(Item::Header { .. }))
 }
 
-/// 投影中的首个账户原数组索引，供 Enter 复制目标与底栏提示共用。
+/// 投影的默认选择，供投影回归断言使用。
+#[cfg(test)]
 fn first_account_index(items: &[Item]) -> Option<usize> {
     items.iter().find_map(|item| match item {
         Item::Account(index) => Some(*index),
@@ -2617,14 +2797,7 @@ fn target_token(accounts: &Accounts, id: &str, revision: u64) -> Option<Token> {
 
 /// 按稳定账户 ID 查找当前原数组索引，供复制验证码复用现有索引接口。
 fn account_index_by_id(accounts: &Accounts, id: &str) -> Option<usize> {
-    let mut index = 0;
-    while let Some(current) = accounts.id(index) {
-        if current == id {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
+    accounts.index_by_id(id)
 }
 
 /// 编辑器保存：修订变化拒绝旧草稿；新建提交 Add，编辑按目标 ID 提交 Update。
@@ -3321,6 +3494,7 @@ mod tests {
             assert_eq!(focused_typing, if dark { 0xa4a2ffff } else { theme.accent });
             let surface = search_surface_color(theme, dark, false);
             assert!(theme::contrast_ratio(focused_typing, surface) >= 3.0);
+            assert!(theme::contrast_ratio(focused_empty, surface) >= 3.);
             // 空搜索框聚焦使用弱焦点色，不与输入时的强强调色相同。
             assert!(
                 theme::contrast_ratio(focused_empty, surface)

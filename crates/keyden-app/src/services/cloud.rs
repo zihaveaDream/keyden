@@ -39,6 +39,13 @@ const MSG_PULL_FAILED: &str = "pull_failed";
 /// 停机后的固定状态码
 const MSG_CLOSED: &str = "closed";
 
+/// 设置页只接收固定状态码及会话时间；凭据与请求内容不进入反馈。
+pub struct Progress {
+    pub busy: bool,
+    pub code: String,
+    pub last_synced: Option<u64>,
+}
+
 /// 同步执行器对外事件；不派生 Debug，避免输出 Vault 内容。
 pub enum CloudEvent {
     /// 忙碌状态、配置或最近结果发生变化，需要父层重新读取。
@@ -79,6 +86,8 @@ struct State {
     proxy: String,
     busy: bool,
     message: String,
+    activity: &'static str,
+    last_synced: Option<u64>,
     awaiting_pull: bool,
     // 初次配置尚未返回时仅记住本地保存时间，绑定得到确认后再安排最新修订。
     initial_save: Option<Instant>,
@@ -101,6 +110,8 @@ impl State {
             proxy,
             busy: false,
             message: String::new(),
+            activity: "",
+            last_synced: None,
             awaiting_pull: false,
             initial_save: None,
             credential_busy: false,
@@ -110,8 +121,9 @@ impl State {
         }
     }
 
+    /// 解绑或清除令牌后都应撤销待推及重试，保留自动推送偏好。
     fn bound(&self) -> bool {
-        self.config.gist_id.is_some()
+        self.config.gist_id.is_some() && self.config.token_tail.is_some()
     }
 
     /// 凭据、绑定与等待落盘的额外忙碌状态。
@@ -124,7 +136,22 @@ impl State {
         let next = self.queue.busy() || self.blocks_extra();
         let changed = next != self.busy;
         self.busy = next;
+        if !next {
+            self.activity = "";
+        }
         changed
+    }
+
+    fn activity(&self, operation: Operation) -> &'static str {
+        match operation {
+            Operation::Validate => "validating",
+            Operation::Check => "checking",
+            Operation::Pull => "pulling",
+            Operation::Push if !self.bound() => "creating",
+            Operation::Push => "pushing",
+            Operation::ForcePush => "force_pushing",
+            Operation::AutoPush => "auto_pushing",
+        }
     }
 
     /// 定时器只在本层没有额外忙碌且队列给出延迟时允许排期。
@@ -143,9 +170,9 @@ impl State {
         let initial_save = self.initial_save.take();
         match result {
             Ok(config) => {
-                let bound_changed = self.bound() != config.gist_id.is_some();
+                let was_bound = self.bound();
                 self.config = config;
-                if bound_changed {
+                if was_bound != self.bound() {
                     self.queue.configure(self.auto, self.bound());
                 }
                 if let Some(saved_at) = initial_save {
@@ -197,6 +224,9 @@ impl State {
         if active {
             match result {
                 Ok(config) => {
+                    if self.config.gist_id != config.gist_id {
+                        self.last_synced = None;
+                    }
                     self.config = config;
                     self.message = credential_message(token, empty).to_owned();
                     self.queue.configure(self.auto, self.bound());
@@ -217,6 +247,7 @@ impl State {
             return Err(ERR_BUSY);
         }
         let ticket = self.queue.start(operation, self.snapshot.revision)?;
+        self.activity = self.activity(operation);
         self.message.clear();
         self.refresh_busy();
         Ok(ticket)
@@ -232,6 +263,15 @@ impl State {
                 self.message = MSG_RECONFIRM.to_owned();
             }
             Decision::Accept => match result {
+                Ok(Reply::BindingChanged(config)) => {
+                    // 切换到新绑定，同时撤销上一目标的待推和上次成功时间。
+                    self.config = config;
+                    self.initial_save = None;
+                    self.last_synced = None;
+                    self.generation = self.generation.wrapping_add(1);
+                    self.queue.configure(self.auto, self.bound());
+                    self.message = "binding_changed".to_owned();
+                }
                 Ok(Reply::Validated) => {
                     self.message = MSG_VALIDATED.to_owned();
                 }
@@ -239,6 +279,7 @@ impl State {
                     Some(id) => {
                         // 绑定期间仍保持忙碌，且绑定结果失效不影响已接受的新建。
                         self.bind_busy = true;
+                        self.activity = "binding_created";
                         self.message.clear();
                         effect = Effect::Bind {
                             id,
@@ -247,12 +288,14 @@ impl State {
                         };
                     }
                     None => {
+                        self.last_synced = Some(keyden_core::unix_now());
                         self.message = MSG_PUSHED.to_owned();
                     }
                 },
                 Ok(Reply::Pulled(vault)) => {
                     // 落盘前保持忙碌，等待 saved(false) 或 pull_failed 确认。
                     self.awaiting_pull = true;
+                    self.activity = "saving_pull";
                     self.message.clear();
                     effect = Effect::Pull {
                         vault: Arc::new(vault),
@@ -301,6 +344,7 @@ impl State {
             match result {
                 Ok(config) => {
                     self.config = config;
+                    self.last_synced = Some(keyden_core::unix_now());
                     self.message = MSG_PUSHED.to_owned();
                     self.queue.configure(self.auto, self.bound());
                     self.generation = self.generation.wrapping_add(1);
@@ -330,6 +374,9 @@ impl State {
         } else {
             self.initial_save = None;
             self.queue.pulled(self.snapshot.revision);
+            if self.awaiting_pull {
+                self.last_synced = Some(keyden_core::unix_now());
+            }
             self.awaiting_pull = false;
             self.message = MSG_PULLED.to_owned();
         }
@@ -415,6 +462,19 @@ impl Cloud {
         &self.state.message
     }
 
+    pub fn progress(&self, code: &str) -> Progress {
+        Progress {
+            busy: self.state.busy,
+            code: if self.state.busy {
+                self.state.activity
+            } else {
+                code
+            }
+            .to_owned(),
+            last_synced: self.state.last_synced,
+        }
+    }
+
     /// 更新自动同步与代理：重配队列使旧请求失效并取消旧计时器。
     pub fn settings(&mut self, auto: bool, proxy: String, cx: &mut Context<Self>) {
         let changed = self.state.settings(auto, proxy);
@@ -430,6 +490,12 @@ impl Cloud {
         let empty = value.trim().is_empty();
         match self.state.begin_credentials() {
             Ok(generation) => {
+                self.state.activity = match (token, empty) {
+                    (true, false) => "saving_token",
+                    (true, true) => "clearing_token",
+                    (false, false) => "binding",
+                    (false, true) => "unbinding",
+                };
                 self.timer = None;
                 self.timer_seq = self.timer_seq.wrapping_add(1);
                 let background = cx.background_executor().spawn(async move {
@@ -602,11 +668,13 @@ impl Cloud {
         self.timer_seq = self.timer_seq.wrapping_add(1);
         let vault = Arc::clone(&self.state.snapshot.vault);
         let proxy = self.state.proxy.clone();
+        let expected_gist = self.state.config.gist_id.clone();
         let background = cx.background_executor().spawn(async move {
             sync::execute(
                 ticket.operation,
                 vault.as_ref(),
                 &proxy,
+                expected_gist.as_deref(),
                 validation.as_deref(),
             )
         });
@@ -653,6 +721,7 @@ impl Cloud {
             }
             return;
         };
+        self.state.activity = self.state.activity(ticket.operation);
         self.state.refresh_busy();
         self.start_network(ticket, None, cx);
     }
@@ -770,6 +839,54 @@ mod tests {
     }
 
     #[test]
+    fn changed_binding_refreshes_config_without_scheduling_or_applying_a_pull() {
+        let mut state = make_state(true, true);
+        state.last_synced = Some(10);
+        let now = Instant::now();
+        state.saved(snapshot(vault(2, 20.), 1), true, now);
+        assert!(state.timer_delay(now).is_some());
+        let pull = state.begin_run(Operation::Pull).unwrap();
+        let result = state.finish_network(
+            pull,
+            Ok(Reply::BindingChanged(config(Some("1234"), Some("a123")))),
+        );
+        assert!(matches!(result.effect, Effect::None));
+        assert_eq!(state.message, "binding_changed");
+        assert_eq!(state.config.gist_id.as_deref(), Some("a123"));
+        assert_eq!(state.snapshot.revision, 1);
+        assert!(state.timer_delay(now).is_none());
+        assert!(state.last_synced.is_none());
+        assert!(!state.busy && !state.awaiting_pull);
+    }
+
+    #[test]
+    fn last_success_only_tracks_accepted_pushes_and_saved_pulls() {
+        let mut state = make_state(false, true);
+        let validation = state.begin_run(Operation::Validate).unwrap();
+        assert_eq!(state.activity, "validating");
+        state.finish_network(validation, Ok(Reply::Validated));
+        let check = state.begin_run(Operation::Check).unwrap();
+        state.finish_network(check, Ok(Reply::Checked(false)));
+        assert!(state.last_synced.is_none());
+
+        let pull = state.begin_run(Operation::Pull).unwrap();
+        state.finish_network(pull, Ok(Reply::Pulled(vault(4, 40.0))));
+        assert_eq!(state.activity, "saving_pull");
+        assert!(state.last_synced.is_none());
+        state.pull_failed();
+        assert!(state.last_synced.is_none());
+
+        let push = state.begin_run(Operation::Push).unwrap();
+        assert_eq!(state.activity, "pushing");
+        state.finish_network(push, Ok(Reply::Pushed { created: None }));
+        assert!(state.last_synced.is_some());
+        assert!(state.activity.is_empty());
+        let generation = state.begin_credentials().unwrap();
+        state.finish_credentials(generation, false, true, Ok(config(Some("1234"), None)));
+        assert!(state.last_synced.is_none());
+    }
+
+    #[test]
     fn accepted_pull_waits_for_saved_false_or_pull_failed() {
         let mut state = make_state(false, true);
         let pull = state.begin_run(Operation::Pull).expect("拉取");
@@ -795,6 +912,7 @@ mod tests {
         assert!(!state.awaiting_pull);
         assert!(!state.busy);
         assert_eq!(state.message, MSG_PULLED);
+        assert!(state.last_synced.is_some());
         assert_eq!(state.snapshot.revision, 1);
         assert_eq!(state.snapshot.vault.vault_version, 7);
         assert_eq!(state.timer_delay(Instant::now()), None);
@@ -1075,6 +1193,21 @@ mod tests {
         let _push = state.begin_run(Operation::Push).expect("推送");
         assert_eq!(state.begin_credentials(), Err(ERR_BUSY));
         assert!(!state.credential_busy);
+    }
+
+    #[test]
+    fn clearing_token_disables_automatic_push_even_with_a_saved_gist() {
+        let mut state = make_state(true, true);
+        let now = Instant::now();
+        state.saved(snapshot(vault(2, 20.), 1), true, now);
+        assert!(state.timer_delay(now).is_some());
+        let generation = state.begin_credentials().unwrap();
+        assert!(state.finish_credentials(generation, true, true, Ok(config(None, Some("abcdef")))));
+        assert_eq!(state.config.gist_id.as_deref(), Some("abcdef"));
+        assert!(!state.bound());
+        assert!(state.timer_delay(now).is_none());
+        state.saved(snapshot(vault(3, 30.), 2), true, now);
+        assert!(state.timer_delay(now).is_none());
     }
 
     #[test]

@@ -10,7 +10,7 @@ A two-factor authenticator that lives in your Windows system tray. Bring it up, 
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Version](https://img.shields.io/badge/version-v0.1.0-5856D6?style=flat-square)](crates/keyden-app/Cargo.toml)
+[![Version](https://img.shields.io/badge/version-v0.2.0-5856D6?style=flat-square)](Cargo.toml)
 [![Windows x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square)](#quick-start)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
@@ -31,12 +31,12 @@ keyden lives in the Windows system tray and generates time-based one-time passwo
 
 ## Quick start
 
-For **Windows 10 version 1809 or later and Windows 11 (x64)**. Choose a package on [Releases](https://github.com/zihaveaDream/keyden/releases). The filenames below use v0.1.0.
+For **Windows 10 version 1809 or later and Windows 11 (x64)**. See [Releases](https://github.com/zihaveaDream/keyden/releases) for published builds. The two packages for v0.2.0 are listed below.
 
 | Choose | Download | Start |
 |---|---|---|
-| Portable ZIP for the CLI or a no-install setup | `keyden_0.1.0_portable_x64.zip` | Extract it and double-click `keyden.exe`. The CLI is `cli\keyden.exe`. |
-| Installer for everyday use on one PC | `keyden_0.1.0_x64-setup.exe` | Follow the prompts and open keyden from the desktop or Start menu. The default folder is `%LOCALAPPDATA%\keyden`. |
+| Portable ZIP for the CLI or a no-install setup | `keyden_0.2.0_portable_x64.zip` | Extract it and double-click `keyden.exe`. The CLI is `cli\keyden.exe`. |
+| Installer for everyday use on one PC | `keyden_0.2.0_x64-setup.exe` | Follow the prompts and open keyden from the desktop or Start menu. The default folder is `%LOCALAPPDATA%\keyden`. |
 
 **The app is portable; your vault stays with your Windows user.** Both editions share the same local vault by default. Quit the running instance from the tray before switching editions. Before moving to a new PC or reinstalling Windows, [export your accounts](#backup-and-migration). Copying the program folder alone leaves the secrets behind.
 
@@ -46,21 +46,21 @@ When setting up two-step verification on a website, choose **Authenticator app**
 
 | Where the QR code is | What to do |
 |---|---|
-| Visible on your desktop | Keep the code in view and click **Screen**. Scanning stops at the first QR code found. |
-| Among several codes, or in a small part of the page | Press `Win+Shift+S`, capture just that code with a small white margin, and click **Clipboard**. There's no need to save the screenshot. |
-| In a file | Click **Image…** and choose a PNG, JPEG, BMP, WebP, or GIF. |
+| Visible on your desktop | Keep the code in view and click **Scan screen**. Scanning stops at the first QR code found. |
+| Among several codes, or in a small part of the page | Press `Win+Shift+S`, capture just that code with a small white margin, and click **Scan clipboard**. There's no need to save the screenshot. |
+| In a file | Click **Choose image** and choose a PNG, JPEG, BMP, WebP, or GIF. |
 
 Check the issuer and account, then click **Add** and **Done**. Click the account row to copy the code, paste it into the website, and complete verification. Store the site's recovery codes somewhere safe.
 
-If you have setup keys or `otpauth://totp/` URLs instead, paste one per line and click **Parse**. For manual entry, click the pencil at the top right. Match the provider's algorithm (SHA1, SHA256, or SHA512), digits (6, 7, or 8), and period (1–3,600 seconds). The defaults are 6 digits and 30 seconds.
+If you have setup keys or `otpauth://totp/` URLs instead, paste one per line and click **Parse**. To specify settings, click **Manual entry** at the top right. Match the provider's algorithm (SHA1, SHA256, or SHA512), digits (6, 7, or 8), and period (1–3,600 seconds). The defaults are 6 digits and 30 seconds.
 
 ### Move from Google Authenticator
 
 Transfer several accounts at once instead of setting up each website again.
 
 1. **Export on your phone.** In Google Authenticator, choose **Transfer accounts → Export accounts**. Verify your identity, select the accounts, and display the transfer QR code. Menu labels may vary by version.
-2. **Open the transfer on your PC.** Securely transfer the QR image to your PC and select **+ → Image…**. If it's already visible on the desktop, use **Screen** or take a snip and choose **Clipboard**. If you already have an `otpauth-migration://` URL, paste it and click **Parse**.
-3. **Review the accounts.** Choose **Add** or **Skip** for each item, or click **Add All**. keyden skips duplicate secrets. If Google shows several QR codes, import each separately and check the added, duplicate, and failed counts.
+2. **Open the transfer on your PC.** Securely transfer the QR image to your PC and select **+ → Choose image**. If it's already visible on the desktop, use **Scan screen** or take a snip and choose **Scan clipboard**. If you already have an `otpauth-migration://` URL, paste it and click **Parse**.
+3. **Review the accounts.** keyden opens a single result for editing. For multiple results, it selects new accounts and marks duplicates. Open a row to edit, add, or skip it, or add the selected accounts together. Check the totals and any failed line numbers before choosing **Done**. Import multiple QR codes separately.
 4. **Test a sign-in.** Keep your original authenticator and recovery codes until you've signed in successfully with keyden. Then remove temporary transfer images and clear the transfer data from clipboard history.
 
 <p align="center">
@@ -78,13 +78,16 @@ These Windows screenshots show keyden v0.1.0 with sample accounts. Group names a
 
 ### Find and organize accounts
 
+The steps below apply to keyden v0.2.0.
+
 | Task | How it works |
 |---|---|
-| Copy a code | Press `Ctrl+Shift+K` or click the tray icon. Search by issuer, account, or label. Click anywhere on a row or press `Enter` for the first visible result. The ring briefly turns into a check mark. |
-| Check the time left | The ring shows the fraction of that account's refresh period remaining and changes color near expiry. keyden checks the time again when you copy. |
+| Copy a code | Press `Ctrl+Shift+K` or click the tray icon. Search by issuer, account, or label. Use the arrow keys to select a row and press `Enter`, or click the row directly. |
+| Navigate | `Ctrl+F` selects the search text, `Ctrl+N` opens Add Account and `Ctrl+,` opens Settings. Use `Ctrl+Enter` to parse pasted keys or links. |
+| Check the time left | The ring turns amber at 10 seconds and red at 5. Copying in the last 3 seconds shows a warning. To wait instead, right-click and select **Wait for next code**, then confirm once the new code appears. |
 | Organize accounts | Right-click a row to edit, label, or pin it. Use the list button on the bottom toolbar to switch between grouped and flat views. Select manual sorting to drag accounts into place. |
 | Search collapsed groups | Matching groups expand temporarily. Clearing the search restores the previous layout. Hiding an unpinned window also clears the search. |
-| Customize the panel | Click the gear and open **Settings → General**. Select English or Simplified Chinese, choose a light or dark theme, or follow Windows. Adjust font size, sorting, launch at login, and the global shortcut. |
+| Customize the panel | Open **Settings → General** to set theme, language, font size, sorting, launch at login, and the global shortcut. Choose standard or compact list density for the current session. |
 
 ### Pin and move the window
 
@@ -102,11 +105,11 @@ These Windows screenshots show keyden v0.1.0 with sample accounts. Group names a
 
 | Goal | Action | Result |
 |---|---|---|
-| Back up keyden or move between Windows and the original macOS app | **Settings → Data → Export JSON** | A vault file with account parameters, labels, and pin status. Use this format for keyden backups. |
-| Move multiple accounts to a compatible authenticator | **Settings → Data → Export TXT** | One `otpauth://totp/` URL per line for exchanging TOTP settings. |
-| Transfer one account | Right-click → **Download QR Code** or **Copy otpauth URL** | A 512 × 512 PNG in Downloads or a URL to paste into another authenticator. |
+| Back up keyden or move between Windows and the original macOS app | **Settings → Data → Export full backup** | A JSON vault file with account parameters, labels, and pin status. Use this format for keyden backups. |
+| Move multiple accounts to a compatible authenticator | **Settings → Data → Export authenticator links** | One `otpauth://totp/` URL per line for exchanging TOTP settings. |
+| Transfer one account | Right-click → **Save QR code** or **Copy link** | A 512 × 512 PNG in Downloads or a URL to paste into another authenticator. |
 
-On the destination PC, select **Settings → Data → Import File…**. Use UTF-8 vault JSON, a JSON array of account objects, or a text file with one OTP URL per line. **File import skips duplicate secrets and adds new accounts without replacing your existing ones.** Check the list and test a code before retiring the old device.
+On the destination PC, select **Settings → Data → Import accounts**. Use UTF-8 vault JSON, a JSON array of account objects, or a text file with one OTP URL per line. **File import skips duplicate secrets and adds new accounts without replacing your existing ones.** Check the list and test a code before retiring the old device.
 
 ### Sync with GitHub Gist
 
@@ -119,9 +122,9 @@ Create a [GitHub personal access token](https://github.com/settings/tokens) with
 
 | Scenario | Action and effect |
 |---|---|
-| First upload | With no Gist ID bound, **Push to Gist** creates a secret Gist and saves its ID. |
+| First upload | If no Gist is linked, choose **Create backup** and confirm to create a secret Gist and save its ID. |
 | Connect an existing backup | Enter the Gist ID, click **Bind**, then **Check Remote**. Back up any local-only accounts before choosing **Pull from Gist**. **Confirming replaces all local accounts with the remote vault.** |
-| Ongoing backups | After binding, check **Auto sync after changes**. When enabled, keyden pushes about two seconds after a local save. Pull manually on other devices. |
+| Ongoing backups | After binding, check **Push changes automatically**. When enabled, keyden pushes about two seconds after a local save. Pull manually on other devices. |
 | Changes on both devices | Pause automatic sync, export your local JSON, pull the remote vault, then import the local file. Review labels for accounts sharing a secret before pushing. |
 
 A normal push checks for a newer remote vault, conflicting contents at the same version, and an empty local vault that would overwrite remote accounts. If the vaults match, the push completes without a write. **Force Push** skips these checks and overwrites the remote vault with the local copy.
@@ -218,8 +221,8 @@ The [installer script](scripts/build-installer.ps1) and [portable packaging scri
 |---|---|
 | Desktop app | `target/release/keyden-app.exe` |
 | CLI | `target/release/keyden.exe` |
-| NSIS installer | `target/release/bundle/nsis/keyden_0.1.0_x64-setup.exe` |
-| Portable ZIP | `target/release/bundle/portable/keyden_0.1.0_portable_x64.zip` |
+| NSIS installer | `target/release/bundle/nsis/keyden_0.2.0_x64-setup.exe` |
+| Portable ZIP | `target/release/bundle/portable/keyden_0.2.0_portable_x64.zip` |
 
 The portable ZIP contains `keyden.exe` at the root (from the formal `keyden-app.exe`) and the CLI at `cli\keyden.exe`. For releases, move the installer and portable ZIP to the top level of `target/`. Compare their hashes before and after the move with `Get-FileHash -Algorithm SHA256`. **`cargo clean` removes the entire `target/` directory, including release packages.** See the [release guidelines](AGENTS.md#发布产物约定).
 

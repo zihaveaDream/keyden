@@ -1028,6 +1028,8 @@ impl HostState {
         } else {
             false
         };
+        #[cfg(feature = "migration-fixture")]
+        self.fixture_dpi()?;
         let final_outer = native::window_outer(self.hwnd).unwrap_or(outer);
         let monitor = native::capture_monitor_for_rect(final_outer).ok();
         Ok(ShowReport {
@@ -1039,6 +1041,51 @@ impl HostState {
             activation,
             animated,
         })
+    }
+
+    /// 仅在隔离构建中让 GPUI 在本窗口处理指定缩放，不更改显示器或系统设置。
+    #[cfg(feature = "migration-fixture")]
+    fn fixture_dpi(&self) -> Result<(), String> {
+        use windows::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::SendMessageW};
+        let dpi = match std::env::var("KEYDEN_FIXTURE_DPI").as_deref() {
+            Err(_) | Ok("") => return Ok(()),
+            Ok("120") => 120i32,
+            Ok("144") => 144i32,
+            _ => return Err("隔离布局只支持模拟 120 或 144 DPI".into()),
+        };
+        // SAFETY: 只读取本线程已创建的面板窗口。
+        let original = unsafe { GetDpiForWindow(self.hwnd) } as i32;
+        if original == 0 || original == dpi {
+            return Ok(());
+        }
+        let outer = native::window_outer(self.hwnd)?;
+        let (width, height) = native::client_size(self.hwnd)?;
+        let scale = |n: i32| (n * dpi + original / 2) / original;
+        let monitor = native::capture_monitor_for_rect(outer)?;
+        let w = outer.right - outer.left + scale(width) - width;
+        let h = outer.bottom - outer.top + scale(height) - height;
+        let left = outer
+            .left
+            .min(monitor.work.right - w)
+            .max(monitor.work.left);
+        let top = outer.top.min(monitor.work.bottom - h).max(monitor.work.top);
+        let rect = RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        let _guard = self.programmatic();
+        // SAFETY: 同线程同步派发。RECT 在 GPUI 读取并返回之前一直有效。
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi | dpi << 16) as usize)),
+                Some(LPARAM((&rect as *const RECT) as isize)),
+            );
+        }
+        Ok(())
     }
 
     fn raw_hide(&self) -> Result<(), String> {
@@ -1218,9 +1265,16 @@ impl HostState {
         Ok(report)
     }
 
-    /// 显示或裁剪后若系统未保持目标层级，单独补设一次；失败时交由宿主报告。
+    /// 首次非激活显示时，连续设置 HWND_TOPMOST 可能都未改变扩展样式。
+    /// 仅在读回为普通层时重新建立层级边界，不改变激活状态与用户图钉。
     fn ensure_layer(&self, expected: bool) -> Result<(), String> {
-        if self.is_topmost() != expected && self.apply_topmost(expected)? != expected {
+        if self.is_topmost() == expected {
+            return Ok(());
+        }
+        if expected {
+            self.apply_topmost(false)?;
+        }
+        if self.apply_topmost(expected)? != expected {
             return Err(format!(
                 "窗口层级核验失败：期望{}",
                 if expected { "置顶" } else { "普通" }
@@ -2667,6 +2721,35 @@ mod tests {
                 // SAFETY: 本线程创建并唯一持有测试窗口。
                 unsafe { DestroyWindow(self.0) }.unwrap();
             }
+        }
+
+        #[test]
+        fn first_nonactivating_show_verifies_the_temporary_layer_without_animation() {
+            let panel = TestWindow::new();
+            let _other = TestWindow::new();
+            let host = HostState::new(panel.0, None).unwrap();
+            host.set_reduced_motion(true).unwrap();
+            let monitor = host.current_monitor().unwrap();
+            let outer = Rect {
+                left: monitor.work.left,
+                top: monitor.work.top + 100,
+                right: monitor.work.left + 160,
+                bottom: monitor.work.top + 260,
+            };
+            host.set_dock_target(Some(DockTarget {
+                edge: DockEdge::Left,
+                outer,
+                monitor,
+            }))
+            .unwrap();
+            let report = host
+                .show_at_outer(outer, ShowActivation::NoActivate)
+                .unwrap();
+            assert!(report.visible && report.topmost && !report.animated);
+            assert!(host.is_topmost() && !host.snapshot().pinned);
+            host.run_panel_input(PanelInput::HardHide).unwrap();
+            assert!(!host.is_topmost());
+            host.shutdown_native();
         }
 
         #[test]

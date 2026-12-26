@@ -1,6 +1,7 @@
-//! 04E-2 设置页通用标签：仅绘制通用设置内容并上报意图。
+//! 通用设置：外观、会话密度、窗口与快捷键、命令行入口和版本信息。
 //! 不直接操作系统或写文件；设置持久化、自启动、热键注册与更新检查由协调者处理。
 
+use super::page::{font_scale, section, Controls};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -13,9 +14,8 @@ use keyden_core::settings::{Language, Settings, ThemeMode};
 
 use crate::platform::windows::accelerator;
 use crate::ui::theme::{
-    button_border_color, filled_accent, hover_color, mix, muted_color, on_accent_color,
-    panel_muted_color, separator_color, switch_track_color, track_color, InteractionGuard, Theme,
-    TEXT_FONT_FAMILY,
+    filled_accent, hover_color, mix, muted_color, separator_color, switch_track_color, track_color,
+    InteractionGuard, Theme, TEXT_FONT_FAMILY,
 };
 
 /// 面板字体族：统一引用主题的微软雅黑常量。
@@ -35,17 +35,17 @@ const CONTENT_PADDING_Y: f32 = 12.;
 /// 内容底部留白，保证最后一个控件完整滚入视口。
 const CONTENT_PADDING_BOTTOM: f32 = 16.;
 /// 卡片间距。
-const CARD_GAP: f32 = 10.;
+const CARD_GAP: f32 = 12.;
 /// 卡片内分组间距。
-const GROUP_GAP: f32 = 12.;
+const GROUP_GAP: f32 = 8.;
 /// 组内标签与控件间距。
-const GROUP_LABEL_GAP: f32 = 6.;
+const GROUP_LABEL_GAP: f32 = 8.;
 /// 行内间距。
-const ROW_GAP: f32 = 10.;
+const ROW_GAP: f32 = 8.;
 /// 按钮高度。
 const BUTTON_HEIGHT: f32 = 32.;
 /// 按钮圆角。
-const BUTTON_RADIUS: f32 = 9.;
+const BUTTON_RADIUS: f32 = 8.;
 /// 按钮左右内边距。
 const BUTTON_PADDING_X: f32 = 12.;
 /// 分段控件外框圆角。
@@ -84,8 +84,17 @@ const FONT_MAX: f64 = 1.30;
 const FONT_STEP: f64 = 0.05;
 /// 字号防抖毫秒数。
 const FONT_DEBOUNCE_MS: u64 = 200;
-/// 通用页焦点停靠点：4 个页内控件 + 返回设置标签。
-const GENERAL_FOCUS_COUNT: usize = 5;
+/// 进入 Tab 顺序的操作；分段选项和滑块单独管理键盘。
+const ACTIONS: &[&str] = &[
+    "general-autostart-switch",
+    "general-hotkey-switch",
+    "general-hotkey-record",
+    "general-reset-window-position",
+    "general-cli-toggle",
+    "general-update",
+    "general-home",
+    "general-release",
+];
 /// 紧凑高度上限（逻辑像素）：340×400 等小窗口启用紧凑分组留白。
 const COMPACT_HEIGHT_MAX: f32 = 420.;
 /// 紧凑模式卡片内边距。
@@ -112,6 +121,8 @@ pub enum GeneralEvent {
     Font(f64),
     /// 切换排序模式。
     Sort(String),
+    /// 列表密度仅在本次会话生效。
+    Compact(bool),
     /// 切换开机自启。
     Autostart(bool),
     /// 切换热键开关或录制到新组合键。
@@ -135,6 +146,8 @@ struct Labels {
     lang_system: &'static str,
     font_size: &'static str,
     sort_order: &'static str,
+    density: &'static str,
+    density_options: [&'static str; 2],
     sort_manual: &'static str,
     sort_name: &'static str,
     sort_hint: &'static str,
@@ -170,9 +183,11 @@ impl Labels {
                 lang_system: "跟随系统",
                 font_size: "字体大小",
                 sort_order: "排序方式",
+                density: "列表密度",
+                density_options: ["标准", "紧凑"],
                 sort_manual: "手动排序",
                 sort_name: "按名称（A-Z）",
-                sort_hint: "手动排序时可在列表中拖拽调整",
+                sort_hint: "可在账户列表中拖动排序",
                 sort_hint_compact: "手动排序时可拖拽调整",
                 launch_at_login: "开机自启",
                 global_hotkey: "全局热键",
@@ -182,8 +197,8 @@ impl Labels {
                 hotkey_current: "当前组合键",
                 hotkey_hint: "按下想要的组合键",
                 hotkey_cancel_hint: "按 Esc 取消",
-                cli_title: "命令行工具",
-                cli_hint: "执行 cargo build -p keyden-cli 生成 keyden.exe，加入 PATH 即可使用",
+                cli_title: "高级 · 命令行工具",
+                cli_hint: r"便携版：运行 cli\keyden.exe。源码构建：执行 cargo build -p keyden-cli，使用 target\debug\keyden.exe。",
                 about: "关于",
                 updates: "更新",
                 version: "版本",
@@ -201,10 +216,12 @@ impl Labels {
                 language: "Language",
                 lang_system: "System",
                 font_size: "Font Size",
-                sort_order: "Sort Order",
+                sort_order: "Sort",
+                density: "Density",
+                density_options: ["Standard", "Compact"],
                 sort_manual: "Manual",
                 sort_name: "By name (A-Z)",
-                sort_hint: "Drag accounts in the list to reorder when Manual is selected",
+                sort_hint: "Drag accounts in the list to reorder",
                 sort_hint_compact: "Drag to reorder in Manual mode",
                 launch_at_login: "Launch at login",
                 global_hotkey: "Global Hotkey",
@@ -214,8 +231,8 @@ impl Labels {
                 hotkey_current: "Current shortcut",
                 hotkey_hint: "Press the desired key combination",
                 hotkey_cancel_hint: "Esc to cancel",
-                cli_title: "CLI",
-                cli_hint: "Build keyden.exe with cargo build -p keyden-cli, then add it to PATH",
+                cli_title: "Advanced · CLI",
+                cli_hint: r"Portable: run cli\keyden.exe. From source: run cargo build -p keyden-cli, then use target\debug\keyden.exe.",
                 about: "About",
                 updates: "Updates",
                 version: "Version",
@@ -392,28 +409,9 @@ fn should_commit_font(slider_dragging: bool, font_pending: Option<f64>) -> bool 
     slider_dragging || font_pending.is_some()
 }
 
-/// 通用页焦点循环：Tab 向后、Shift+Tab 向前，无焦点时按方向落到首尾；
-/// 第 5 个停靠点（索引 4）表示返回设置标签栏。
-fn next_focus_target(current: Option<usize>, count: usize, backward: bool) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    match current {
-        Some(index) if index < count => {
-            if backward {
-                (index + count - 1) % count
-            } else {
-                (index + 1) % count
-            }
-        }
-        _ => {
-            if backward {
-                count - 1
-            } else {
-                0
-            }
-        }
-    }
+/// 密度与字号分别改变示例的基准字号和缩放比例。
+fn preview_size(compact: bool, value: f64) -> f32 {
+    (if compact { 18. } else { 22. }) * font_scale(value)
 }
 
 /// 圆周定位比例夹紧到 0..1。
@@ -579,7 +577,10 @@ pub struct GeneralView {
     language_focus: FocusHandle,
     sort_focus: FocusHandle,
     slider_focus: FocusHandle,
-    return_focus: Option<FocusHandle>,
+    density_focus: FocusHandle,
+    compact_list: bool,
+    cli_expanded: bool,
+    pub(super) controls: Controls,
     recording: bool,
     slider_dragging: bool,
     font_value: f64,
@@ -598,6 +599,7 @@ impl GeneralView {
     pub fn new(
         settings: Settings,
         autostart: bool,
+        compact_list: bool,
         theme: Theme,
         dark: bool,
         zh: bool,
@@ -611,11 +613,14 @@ impl GeneralView {
             dark,
             zh,
             focus_handle: cx.focus_handle(),
-            theme_focus: cx.focus_handle(),
-            language_focus: cx.focus_handle(),
-            sort_focus: cx.focus_handle(),
-            slider_focus: cx.focus_handle(),
-            return_focus: None,
+            theme_focus: cx.focus_handle().tab_stop(true),
+            language_focus: cx.focus_handle().tab_stop(true),
+            sort_focus: cx.focus_handle().tab_stop(true),
+            density_focus: cx.focus_handle().tab_stop(true),
+            slider_focus: cx.focus_handle().tab_stop(true),
+            compact_list,
+            cli_expanded: false,
+            controls: Controls::new(ACTIONS, cx),
             recording: false,
             slider_dragging: false,
             font_value,
@@ -638,61 +643,27 @@ impl GeneralView {
         zh: bool,
         cx: &mut Context<Self>,
     ) {
-        self.font_value = clamp_font(settings.font_scale);
+        // 自启状态等异步回执不得打断尚未松手的字号拖动。
+        if !self.slider_dragging && self.font_pending.is_none() {
+            self.font_value = clamp_font(settings.font_scale);
+        }
         self.settings = settings;
         self.autostart = autostart;
         self.theme = theme;
         self.dark = dark;
         self.zh = zh;
-        self.slider_dragging = false;
-        self.font_pending = None;
-        self._font_task = None;
         cx.notify();
     }
 
-    /// 记录设置标签栏的返回焦点，供 Tab 从页内回到标签栏。
-    pub(super) fn set_return_focus(&mut self, handle: FocusHandle) {
-        self.return_focus = Some(handle);
+    fn scale(&self) -> f32 {
+        font_scale(self.settings.font_scale)
     }
 
-    /// 标签聚焦后按 Tab 进入通用页：向后取首项，向前取末项（滑块）。
-    pub(super) fn focus_content(
-        &mut self,
-        backward: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let handle = if backward {
-            &self.slider_focus
+    fn secondary(&self) -> u32 {
+        if self.theme.high_contrast() {
+            self.theme.text
         } else {
-            &self.theme_focus
-        };
-        window.focus(handle, cx);
-    }
-
-    /// 在页内 4 个控件与设置标签栏之间循环；返回 false 时保留事件不消费。
-    fn focus_next_control(
-        &mut self,
-        backward: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let handles = [
-            &self.theme_focus,
-            &self.language_focus,
-            &self.sort_focus,
-            &self.slider_focus,
-        ];
-        let current = handles.iter().position(|handle| handle.is_focused(window));
-        let target = next_focus_target(current, GENERAL_FOCUS_COUNT, backward);
-        if target < handles.len() {
-            window.focus(handles[target], cx);
-            true
-        } else if let Some(return_focus) = self.return_focus.as_ref() {
-            window.focus(return_focus, cx);
-            true
-        } else {
-            false
+            muted_color(self.dark)
         }
     }
 
@@ -783,6 +754,15 @@ impl GeneralView {
         cx.notify();
     }
 
+    fn pick_density(&mut self, compact: bool, cx: &mut Context<Self>) {
+        self.recording = false;
+        if self.compact_list != compact {
+            self.compact_list = compact;
+            cx.emit(GeneralEvent::Compact(compact));
+            cx.notify();
+        }
+    }
+
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
         self.recording = false;
         self.autostart = !self.autostart;
@@ -807,20 +787,12 @@ impl GeneralView {
         cx.notify();
     }
 
-    /// 录制态捕获按键；非录制态在页内 4 个控件与设置标签栏之间用 Tab/Shift+Tab 循环焦点。
+    /// 录制期间独占键盘；取消时不改动已配置的组合键。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.is_held {
             return;
         }
-        if !self.recording {
-            if event.keystroke.key.as_str() == "tab"
-                && self.focus_next_control(event.keystroke.modifiers.shift, window, cx)
-            {
-                cx.stop_propagation();
-            }
-            return;
-        }
-        if !self.focus_handle.is_focused(window) {
+        if !self.recording || !self.focus_handle.is_focused(window) {
             return;
         }
         let mods = ModifierState {
@@ -832,6 +804,10 @@ impl GeneralView {
         };
         let capture = capture_hotkey(mods, &event.keystroke.key);
         cx.stop_propagation();
+        if !matches!(capture, HotkeyCapture::Ignore) {
+            self.controls
+                .focus(self.controls.handle("general-hotkey-record"), window, cx);
+        }
         match capture {
             HotkeyCapture::Cancel => {
                 self.recording = false;
@@ -851,12 +827,17 @@ impl GeneralView {
         }
     }
 
-    /// 更新滑块实时预览并重置 200ms 防抖定时器。
+    /// 鼠标拖动只预览，键盘连续调节沿用防抖。
     fn set_font_preview(&mut self, value: f64, cx: &mut Context<Self>) {
         self.recording = false;
         let value = snap_font(value);
         self.font_value = value;
         self.font_pending = Some(value);
+        self._font_task = None;
+        if self.slider_dragging {
+            cx.notify();
+            return;
+        }
         self._font_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(FONT_DEBOUNCE_MS))
@@ -902,6 +883,7 @@ impl GeneralView {
 
     fn card(&self, compact: bool) -> Div {
         let glass = (self.theme.card & 0xff) != 0xff;
+        let high = self.theme.high_contrast();
         let padding = if compact {
             COMPACT_CARD_PADDING
         } else {
@@ -912,8 +894,12 @@ impl GeneralView {
             .w_full()
             .p(px(padding))
             .rounded(px(CARD_RADIUS))
-            .when(glass, |d| {
-                d.border_1().border_color(rgba(separator_color(self.dark)))
+            .when(glass || high, |d| {
+                d.border_1().border_color(rgba(if high {
+                    self.theme.text
+                } else {
+                    separator_color(self.dark)
+                }))
             })
             .bg(rgba(self.theme.card))
             .flex()
@@ -921,12 +907,16 @@ impl GeneralView {
             .gap(px(ROW_GAP))
     }
 
+    fn label_width(&self) -> f32 {
+        (if self.zh { 54. } else { 64. }) * self.scale()
+    }
+
     fn group_label(&self, text: &'static str) -> Div {
         div()
             .w_full()
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(rgba(muted_color(self.dark)))
+            .text_size(px(12. * self.scale()))
+            .line_height(px(16. * self.scale()))
+            .text_color(rgba(self.secondary()))
             .child(text)
     }
 
@@ -940,16 +930,23 @@ impl GeneralView {
             .flex_none()
             .w_full()
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(label_gap))
-            .child(self.group_label(label))
-            .child(control)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(self.label_width()))
+                    .child(self.group_label(label)),
+            )
+            .child(div().flex_1().min_w_0().child(control))
     }
 
     /// 纯视觉开关：状态由所在整行按钮承载，点击区域覆盖整行。
     fn switch_visual(&self, on: bool) -> Div {
-        let track = if on {
-            self.theme.accent
+        let track = if self.theme.high_contrast() {
+            self.theme.text
+        } else if on {
+            filled_accent(self.theme, self.dark)
         } else {
             switch_track_color(self.dark)
         };
@@ -970,7 +967,11 @@ impl GeneralView {
                     .w(px(SWITCH_THUMB))
                     .h(px(SWITCH_THUMB))
                     .rounded(px(SWITCH_THUMB / 2.))
-                    .bg(rgba(0xffff_ffff)),
+                    .bg(rgba(if self.theme.high_contrast() {
+                        self.theme.card
+                    } else {
+                        0xffff_ffff
+                    })),
             )
     }
 
@@ -984,12 +985,12 @@ impl GeneralView {
         on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let hover = hover_color(self.dark);
-        div()
-            .id(id)
+        self.controls
+            .button(id, true, self.theme.accent)
             .occlude()
             .flex_none()
             .w_full()
-            .min_h(px(30.))
+            .min_h(px(32.))
             .py(px(3.))
             .flex()
             .flex_row()
@@ -1014,27 +1015,42 @@ impl GeneralView {
         let dark = self.dark;
         let theme = self.theme;
         let hover = hover_color(dark);
-        div()
-            .id(id)
+        self.controls
+            .button(id, true, self.theme.accent)
             .occlude()
             .flex_none()
             .min_w_0()
-            .h(px(BUTTON_HEIGHT))
+            .min_h(px((BUTTON_HEIGHT * self.scale()).max(BUTTON_HEIGHT)))
             .px(px(BUTTON_PADDING_X))
+            .py(px(4.))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(BUTTON_RADIUS))
             .border_1()
-            .border_color(rgba(button_border_color(dark)))
-            .bg(rgba(theme.input))
-            .text_size(px(FONT_SIZE))
-            .text_color(rgba(theme.text))
+            .border_color(rgba(if theme.high_contrast() { theme.text } else { 0 }))
+            .bg(rgba(if theme.high_contrast() {
+                theme.card
+            } else {
+                theme.input
+            }))
+            .text_size(px(FONT_SIZE * self.scale()))
+            .text_color(rgba(if theme.high_contrast() {
+                theme.text
+            } else {
+                theme.accent
+            }))
             .cursor(CursorStyle::PointingHand)
             .hover(move |style| style.bg(rgba(hover)))
             .active(|style| style.opacity(0.88))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            .child(div().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_center()
+                    .whitespace_normal()
+                    .child(label),
+            )
     }
 
     fn row(label: &'static str, control: impl IntoElement) -> Div {
@@ -1049,7 +1065,7 @@ impl GeneralView {
             .child(control)
     }
 
-    /// 单个分段选项的视觉状态：强调色填充表示当前选中，未选中保持正文对比度。
+    /// 设置选项以中性底色和字重区分，焦点轮廓单独绘制在分段组外。
     fn segment_item(&self, id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
         let theme = self.theme;
         let dark = self.dark;
@@ -1058,19 +1074,27 @@ impl GeneralView {
             .id(id)
             .flex_1()
             .min_w_0()
-            .px(px(6.))
+            .px(px(2.))
             .py(px(6.))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(SEGMENT_ITEM_RADIUS))
-            .text_size(px(12.))
-            .line_height(px(16.))
+            .text_size(px(12. * self.scale()))
+            .line_height(px(16. * self.scale()))
             .cursor(CursorStyle::PointingHand)
             .when(selected, |d| {
-                d.bg(rgba(filled_accent(theme, dark)))
-                    .text_color(rgba(on_accent_color()))
-                    .font_weight(FontWeight::BOLD)
+                d.bg(rgba(if theme.high_contrast() {
+                    theme.text
+                } else {
+                    theme.card | 0xff
+                }))
+                .text_color(rgba(if theme.high_contrast() {
+                    theme.card
+                } else {
+                    theme.text
+                }))
+                .font_weight(FontWeight::BOLD)
             })
             .when(!selected, |d| {
                 d.text_color(rgba(theme.text))
@@ -1084,7 +1108,6 @@ impl GeneralView {
         &self,
         id: &'static str,
         focus: &FocusHandle,
-        tab_index: isize,
         focused: bool,
     ) -> Stateful<Div> {
         div()
@@ -1101,9 +1124,14 @@ impl GeneralView {
             } else {
                 0x0000_0000
             }))
-            .bg(rgba(track_color(self.dark)))
+            .bg(rgba(if self.theme.high_contrast() {
+                self.theme.panel
+            } else {
+                track_color(self.dark)
+            }))
             .track_focus(focus)
-            .tab_index(tab_index)
+            .relative()
+            .child(self.controls.marker(focus))
     }
 
     fn theme_group(
@@ -1116,7 +1144,7 @@ impl GeneralView {
         let focused = self.theme_focus.is_focused(window);
         let selected = theme_index(self.settings.theme);
         let mut container = self
-            .segmented_container("general-theme-group", &self.theme_focus, 0, focused)
+            .segmented_container("general-theme-group", &self.theme_focus, focused)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if let Some(next) = segmented_step(
                     event.keystroke.key.as_str(),
@@ -1163,7 +1191,7 @@ impl GeneralView {
         let focused = self.language_focus.is_focused(window);
         let selected = language_index(self.settings.language);
         let mut container = self
-            .segmented_container("general-language-group", &self.language_focus, 1, focused)
+            .segmented_container("general-language-group", &self.language_focus, focused)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if let Some(next) = segmented_step(
                     event.keystroke.key.as_str(),
@@ -1205,7 +1233,7 @@ impl GeneralView {
     ) -> Div {
         let focused = self.sort_focus.is_focused(window);
         let mut container = self
-            .segmented_container("general-sort-group", &self.sort_focus, 2, focused)
+            .segmented_container("general-sort-group", &self.sort_focus, focused)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let current = sort_index(&this.settings.sort_mode);
                 if let Some(next) = segmented_step(event.keystroke.key.as_str(), current, 2) {
@@ -1246,9 +1274,10 @@ impl GeneralView {
         };
         let hint = div()
             .w_full()
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .text_color(rgba(muted_color(self.dark)))
+            .pl(px(self.label_width() + label_gap))
+            .text_size(px(11. * self.scale()))
+            .line_height(px(16. * self.scale()))
+            .text_color(rgba(self.secondary()))
             .whitespace_normal()
             .child(hint_text);
         div()
@@ -1256,10 +1285,49 @@ impl GeneralView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(label_gap))
-            .child(self.group_label(labels.sort_order))
-            .child(container)
-            .child(hint)
+            .gap(px(4.))
+            .child(self.group(labels.sort_order, container, compact))
+            .when(self.settings.sort_mode == SORT_MANUAL, |d| d.child(hint))
+    }
+
+    fn density_group(
+        &self,
+        labels: &Labels,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut container = self
+            .segmented_container(
+                "general-density-group",
+                &self.density_focus,
+                self.density_focus.is_focused(window),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if let Some(next) = segmented_step(
+                    event.keystroke.key.as_str(),
+                    usize::from(this.compact_list),
+                    2,
+                ) {
+                    cx.stop_propagation();
+                    this.pick_density(next == 1, cx);
+                }
+            }));
+        for (index, label) in labels.density_options.into_iter().enumerate() {
+            let value = index == 1;
+            let option = self
+                .segment_item(
+                    ["general-standard", "general-compact"][index],
+                    label,
+                    self.compact_list == value,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.density_focus, cx);
+                    this.pick_density(value, cx);
+                }));
+            container = container.child(option);
+        }
+        self.group(labels.density, container, compact)
     }
 
     fn font_group(
@@ -1269,47 +1337,58 @@ impl GeneralView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let muted = muted_color(self.dark);
+        let muted = self.secondary();
         let percent = (self.font_value * 100.0).round() as i32;
-        let row = div()
+        let preview = preview_size(self.compact_list, self.font_value);
+        div()
+            .flex_none()
             .w_full()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
+            .flex_col()
+            .gap(px(if compact { 2. } else { 4. }))
             .child(
                 div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .line_height(px(20.))
-                    .text_color(rgba(muted))
-                    .child("A"),
-            )
-            .child(self.slider(window, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(17.))
-                    .line_height(px(20.))
-                    .text_color(rgba(muted))
-                    .child("A"),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(42.))
+                    .w_full()
                     .flex()
-                    .flex_row()
-                    .justify_end()
-                    .text_color(rgba(muted))
-                    .child(format!("{percent}%")),
-            );
-        self.group(labels.font_size, row, compact)
+                    .items_center()
+                    .child(div().flex_1().child(self.group_label(labels.font_size)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(preview))
+                            .line_height(px(1.45 * preview))
+                            .child("012 345"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.slider(window, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgba(muted))
+                            .child(format!("{percent}%")),
+                    ),
+            )
     }
 
     fn slider(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let accent = self.theme.accent;
-        let track = track_color(self.dark);
+        let track = if self.theme.high_contrast() {
+            self.theme.text
+        } else {
+            switch_track_color(self.dark)
+        };
+        let rim = if self.theme.high_contrast() {
+            self.theme.card
+        } else {
+            0xffff_ffff
+        };
         let fraction = font_fraction(self.font_value);
         let focused = self.slider_focus.is_focused(window);
         let this = cx.weak_entity();
@@ -1328,7 +1407,7 @@ impl GeneralView {
             .border_1()
             .border_color(rgba(if focused { accent } else { 0x0000_0000 }))
             .track_focus(&self.slider_focus)
-            .tab_index(3)
+            .child(self.controls.marker(&self.slider_focus))
             .cursor(CursorStyle::PointingHand)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.step_font_with_key(event.keystroke.key.as_str(), cx) {
@@ -1387,9 +1466,8 @@ impl GeneralView {
                                 point(px(thumb_x - outer), px(center_y - outer)),
                                 size(px(outer * 2.), px(outer * 2.)),
                             );
-                            window.paint_quad(
-                                fill(outer_bounds, rgba(0xffff_ffff)).corner_radii(px(outer)),
-                            );
+                            window
+                                .paint_quad(fill(outer_bounds, rgba(rim)).corner_radii(px(outer)));
                             let inner = SLIDER_THUMB_INNER;
                             let inner_bounds = Bounds::new(
                                 point(px(thumb_x - inner), px(center_y - inner)),
@@ -1470,20 +1548,21 @@ impl GeneralView {
             .child(self.theme_group(labels, compact, window, cx))
             .child(self.language_group(labels, compact, window, cx))
             .child(self.sort_group(labels, compact, window, cx))
+            .child(self.density_group(labels, compact, window, cx))
             .child(self.font_group(labels, compact, window, cx))
     }
 
-    /// 当前组合键展示：微软雅黑、单行截断，窄屏不撑开布局；未设置时使用弱化正文色。
+    /// 窄屏和长组合键由外层换行，组合键与按钮分别保持完整。
     fn hotkey_value(&self, text: &str, unset: bool) -> Div {
         div()
-            .flex_1()
+            .flex_none()
             .min_w_0()
-            .truncate()
-            .text_size(px(12.))
-            .line_height(px(18.))
+            .whitespace_normal()
+            .text_size(px(12. * self.scale()))
+            .line_height(px(18. * self.scale()))
             .when(!unset, |d| d.font_weight(FontWeight::MEDIUM))
             .text_color(rgba(if unset {
-                muted_color(self.dark)
+                self.secondary()
             } else {
                 self.theme.text
             }))
@@ -1503,7 +1582,24 @@ impl GeneralView {
                 .child(
                     self.button(
                         "general-hotkey-record",
-                        labels.hotkey_hint.to_owned(),
+                        {
+                            let m = window.modifiers();
+                            let prefix = [
+                                (m.control, "Ctrl"),
+                                (m.alt, "Alt"),
+                                (m.shift, "Shift"),
+                                (m.platform, "Super"),
+                            ]
+                            .into_iter()
+                            .filter_map(|(held, label)| held.then_some(label))
+                            .collect::<Vec<_>>()
+                            .join("+");
+                            if prefix.is_empty() {
+                                labels.hotkey_hint.to_owned()
+                            } else {
+                                format!("{prefix} + …")
+                            }
+                        },
                         cx,
                         |this, window, cx| this.start_recording(window, cx),
                     )
@@ -1515,15 +1611,28 @@ impl GeneralView {
                 .child(
                     div()
                         .w_full()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(rgba(muted_color(self.dark)))
-                        .child(labels.hotkey_cancel_hint),
+                        .text_size(px(11. * self.scale()))
+                        .line_height(px(16. * self.scale()))
+                        .text_color(rgba(self.secondary()))
+                        .whitespace_normal()
+                        .child(if accel.is_empty() {
+                            labels.hotkey_cancel_hint.to_owned()
+                        } else {
+                            format!(
+                                "{} {} · {}",
+                                labels.hotkey_current, accel, labels.hotkey_cancel_hint
+                            )
+                        }),
                 ),
-            HotkeyAction::Change => {
-                let change = self.button(
+            HotkeyAction::Change | HotkeyAction::RecordEnable => {
+                let title = if matches!(action, HotkeyAction::Change) {
+                    labels.hotkey_change
+                } else {
+                    labels.hotkey_record_enable
+                };
+                let button = self.button(
                     "general-hotkey-record",
-                    labels.hotkey_change.to_owned(),
+                    title.to_owned(),
                     cx,
                     |this, window, cx| this.start_recording(window, cx),
                 );
@@ -1535,46 +1644,17 @@ impl GeneralView {
                 div()
                     .w_full()
                     .flex()
-                    .flex_row()
+                    .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.))
                     .child(value)
-                    .child(change)
-            }
-            HotkeyAction::RecordEnable => {
-                let enable = self
-                    .button(
-                        "general-hotkey-record",
-                        labels.hotkey_record_enable.to_owned(),
-                        cx,
-                        |this, window, cx| this.start_recording(window, cx),
-                    )
-                    .w_full();
-                let mut column = div().w_full().flex().flex_col().gap(px(6.));
-                if !accel.is_empty() {
-                    // 关闭开关后仍展示已保存组合键，录制按钮明确“并启用”。
-                    column = column.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.))
-                                    .line_height(px(16.))
-                                    .text_color(rgba(muted_color(self.dark)))
-                                    .child(labels.hotkey_current),
-                            )
-                            .child(self.hotkey_value(&accel, false)),
-                    );
-                }
-                column.child(enable)
+                    .child(button)
             }
         };
         self.card(false)
+            .py(px(8.))
+            .gap(px(4.))
             .child(self.toggle_row(
                 "general-autostart-switch",
                 labels.launch_at_login,
@@ -1588,7 +1668,7 @@ impl GeneralView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .child(self.toggle_row(
                         "general-hotkey-switch",
                         labels.global_hotkey,
@@ -1598,50 +1678,46 @@ impl GeneralView {
                     ))
                     .child(record_control),
             )
+            .child(self.reset_window_button(labels, cx))
     }
 
-    fn cli_block(&self, labels: &Labels) -> Div {
-        let secondary = panel_muted_color(self.dark);
+    fn cli_block(&self, labels: &Labels, cx: &mut Context<Self>) -> Div {
+        let toggle = self
+            .controls
+            .disclosure(
+                "general-cli-toggle",
+                self.theme,
+                self.scale(),
+                "\u{e756}",
+                labels.cli_title,
+                self.cli_expanded,
+                true,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cli_expanded = !this.cli_expanded;
+                cx.notify();
+            }));
         div()
             .flex_none()
             .w_full()
-            .px(px(4.))
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgba(secondary))
-                    .child(labels.cli_title),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .whitespace_normal()
-                    .text_color(rgba(secondary))
-                    .child("keyden get GitHub · keyden list"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .whitespace_normal()
-                    .text_color(rgba(secondary))
-                    .child(labels.cli_hint),
-            )
+            .gap(px(8.))
+            .child(toggle)
+            .when(self.cli_expanded, |d| {
+                d.child(
+                    self.card(false)
+                        .text_size(px(12. * self.scale()))
+                        .line_height(px(18. * self.scale()))
+                        .text_color(rgba(self.secondary()))
+                        .child(div().w_full().whitespace_normal().child(labels.cli_hint))
+                        .child("keyden get GitHub · keyden list"),
+                )
+            })
     }
 
     fn about_card(&self, labels: &Labels, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
-        let muted = muted_color(self.dark);
+        let muted = self.secondary();
         let version = div()
             .flex_none()
             .text_color(rgba(muted))
@@ -1655,31 +1731,11 @@ impl GeneralView {
                 cx.emit(GeneralEvent::Update);
             },
         );
-        let mut card = self
+        let card = self
             .card(false)
-            .gap(px(10.))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgba(muted))
-                    .child(labels.about),
-            )
+            .gap(px(8.))
             .child(Self::row(labels.version, version))
             .child(Self::row(labels.updates, update));
-        if !self.status_message.is_empty() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgba(theme.accent))
-                    .child(self.status_message.clone()),
-            );
-        }
         let home = self
             .button(
                 "general-home",
@@ -1717,44 +1773,16 @@ impl GeneralView {
         card.child(links)
     }
 
-    /// 低调的恢复默认窗口位置入口：无边框弱化文字按钮，点击只发出独立事件。
     fn reset_window_button(&self, labels: &Labels, cx: &mut Context<Self>) -> Div {
-        let dark = self.dark;
-        let hover = hover_color(dark);
-        div()
-            .flex_none()
-            .w_full()
-            .flex()
-            .flex_row()
-            .justify_end()
-            .child(
-                div()
-                    .id("general-reset-window-position")
-                    .occlude()
-                    .h(px(BUTTON_HEIGHT))
-                    .px(px(BUTTON_PADDING_X))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(BUTTON_RADIUS))
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgba(muted_color(dark)))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |style| style.bg(rgba(hover)))
-                    .active(|style| style.opacity(0.88))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.recording = false;
-                        cx.emit(ResetWindowPosition);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(labels.reset_window_position),
-                    ),
+        div().flex_none().w_full().child(
+            self.button(
+                "general-reset-window-position",
+                labels.reset_window_position.to_owned(),
+                cx,
+                |_, _, cx| cx.emit(ResetWindowPosition),
             )
+            .w_full(),
+        )
     }
 }
 
@@ -1788,24 +1816,55 @@ impl Render for GeneralView {
         if self.recording && !self.focus_handle.is_focused(window) {
             self.recording = false;
         }
-        let compact = compact_height(window.viewport_size().height.as_f32());
+        let scale = self.scale();
+        let compact = compact_height(window.viewport_size().height.as_f32() / scale);
+        let heading = |symbol, title, card| {
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(if compact { 4. } else { 8. }))
+                .child(section(theme, scale, symbol, title))
+                .child(card)
+        };
         let body = div()
             .id("general-body")
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.controls.scroll)
             .px(px(CONTENT_PADDING_X))
             .pt(px(CONTENT_PADDING_Y))
             .pb(px(CONTENT_PADDING_BOTTOM))
             .flex()
             .flex_col()
             .gap(px(CARD_GAP))
-            .child(self.choices_card(&labels, compact, window, cx))
-            .child(self.hotkey_card(&labels, window, cx))
-            .child(self.reset_window_button(&labels, cx))
-            .child(self.cli_block(&labels))
-            .child(self.about_card(&labels, cx));
+            .child(heading(
+                "\u{e790}",
+                if self.zh {
+                    "外观与列表"
+                } else {
+                    "Appearance and list"
+                },
+                self.choices_card(&labels, compact, window, cx),
+            ))
+            .child(heading(
+                "\u{e765}",
+                if self.zh {
+                    "窗口与快捷键"
+                } else {
+                    "Window and shortcuts"
+                },
+                self.hotkey_card(&labels, window, cx),
+            ))
+            .child(self.cli_block(&labels, cx))
+            .child(heading(
+                "\u{e946}",
+                labels.about,
+                self.about_card(&labels, cx),
+            ));
 
         div()
             .id("general-view")
@@ -1815,17 +1874,36 @@ impl Render for GeneralView {
             .flex_col()
             .track_focus(&self.focus_handle)
             .font_family(FONT_FAMILY)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(FONT_SIZE * self.scale()))
+            .line_height(px(LINE_HEIGHT * self.scale()))
             .text_color(rgba(theme.text))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|this, _, _, cx| {
+                if this.recording {
+                    cx.notify()
+                }
+            }))
             .child(body)
+            .when(!self.status_message.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .whitespace_normal()
+                        .text_color(rgba(theme.text))
+                        .child(self.status_message.clone()),
+                )
+            })
     }
 }
 
 /// 录制中的按钮底色：强调色低透明度叠在卡片上。
 fn accent_tint(theme: Theme, dark: bool) -> u32 {
-    if dark {
+    if theme.high_contrast() {
+        theme.card
+    } else if dark {
         mix(theme.card | 0xff, theme.accent, 0.22)
     } else {
         mix(theme.card | 0xff, theme.accent, 0.12)
@@ -1843,7 +1921,7 @@ fn segment_hover_color(dark: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::theme::contrast_ratio;
+    use crate::ui::theme::{contrast_ratio, on_accent_color};
 
     fn mods(ctrl: bool, alt: bool, shift: bool, super_key: bool) -> ModifierState {
         ModifierState {
@@ -2037,32 +2115,20 @@ mod tests {
     }
 
     #[test]
-    fn focus_cycle_returns_to_settings_tabs_from_both_ends() {
-        assert_eq!(next_focus_target(None, GENERAL_FOCUS_COUNT, false), 0);
-        assert_eq!(next_focus_target(None, GENERAL_FOCUS_COUNT, true), 4);
-        assert_eq!(next_focus_target(Some(0), GENERAL_FOCUS_COUNT, false), 1);
-        assert_eq!(next_focus_target(Some(1), GENERAL_FOCUS_COUNT, false), 2);
-        assert_eq!(next_focus_target(Some(2), GENERAL_FOCUS_COUNT, false), 3);
-        // 最后一个控件 Tab 返回设置标签，不再绕回第一个控件形成闭环。
-        assert_eq!(next_focus_target(Some(3), GENERAL_FOCUS_COUNT, false), 4);
-        // 第一个控件 Shift+Tab 直接返回设置标签，其余反向逐个回退。
-        assert_eq!(next_focus_target(Some(0), GENERAL_FOCUS_COUNT, true), 4);
-        assert_eq!(next_focus_target(Some(1), GENERAL_FOCUS_COUNT, true), 0);
-        assert_eq!(next_focus_target(Some(3), GENERAL_FOCUS_COUNT, true), 2);
-        assert_eq!(next_focus_target(Some(9), GENERAL_FOCUS_COUNT, false), 0);
-        assert_eq!(next_focus_target(Some(0), 0, false), 0);
-        // 完整路径：标签 Tab 进入内容首项（0），连续 Tab 经过 1、2、3 后回到标签。
-        let mut current = Some(0);
-        let mut visited = vec![0];
-        loop {
-            let next = next_focus_target(current, GENERAL_FOCUS_COUNT, false);
-            if next == 4 {
-                break;
-            }
-            visited.push(next);
-            current = Some(next);
-        }
-        assert_eq!(visited, vec![0, 1, 2, 3]);
+    fn density_is_independent_of_scale_and_localized() {
+        assert_eq!(preview_size(false, 1.), 22.);
+        assert_eq!(preview_size(true, 1.), 18.);
+        assert!(preview_size(false, 1.3) > preview_size(false, 1.));
+        assert!(preview_size(true, 0.85) < preview_size(true, 1.));
+        assert_eq!(Labels::new(true).density_options, ["标准", "紧凑"]);
+        assert_eq!(Labels::new(false).density_options, ["Standard", "Compact"]);
+        assert_eq!(
+            ACTIONS.len(),
+            ACTIONS
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
     }
 
     #[test]
@@ -2261,34 +2327,22 @@ mod tests {
         assert!(!compact_height(560.));
         assert!(!compact_height(f32::NAN));
         assert!(!compact_height(f32::INFINITY));
-        // 340×400 下设置页头部 52 + 标签栏 36，正文视口为 312。
-        let body_viewport = 400. - 52. - 36.;
-        let label = 16.;
-        let compact = 2. * COMPACT_CARD_PADDING
-            + 2. * (label + COMPACT_GROUP_LABEL_GAP + SEGMENT_MIN_HEIGHT)
-            + (label
-                + COMPACT_GROUP_LABEL_GAP
-                + SEGMENT_MIN_HEIGHT
-                + COMPACT_GROUP_LABEL_GAP
-                + 16.)
-            + (label + COMPACT_GROUP_LABEL_GAP + SLIDER_HEIGHT)
-            + 3. * COMPACT_GROUP_GAP;
-        let used = CONTENT_PADDING_Y + compact + CONTENT_PADDING_BOTTOM;
+        // 4 个横向分段控件，字号预览与滑块各占一行；短窗口正文可独立滚动。
+        let choices =
+            4. * SEGMENT_MIN_HEIGHT + 16. + 4. + 1.45 * preview_size(false, 1.) + SLIDER_HEIGHT;
+        let compact = 2. * COMPACT_CARD_PADDING + 4. * COMPACT_GROUP_GAP + choices + 2.;
+        let normal = 2. * CARD_PADDING + 4. * GROUP_GAP + choices + 4.;
+        assert!(compact < normal);
         assert!(
-            used <= body_viewport,
-            "compact used={used} viewport={body_viewport}"
+            CONTENT_PADDING_Y
+                + 2. * (20. + 8.)
+                + CARD_GAP
+                + normal
+                + 8.
+                + 2. * (BUTTON_HEIGHT + 4.)
+                + BUTTON_HEIGHT
+                < 560. - 52. - 36.
         );
-        assert!(
-            body_viewport - used >= 12.,
-            "compact slider should keep bottom margin"
-        );
-        // 常规模式保持原间距，说明紧凑模式确实减少了纵向占用。
-        let normal = 2. * CARD_PADDING
-            + 2. * (label + GROUP_LABEL_GAP + SEGMENT_MIN_HEIGHT)
-            + (label + GROUP_LABEL_GAP + SEGMENT_MIN_HEIGHT + GROUP_LABEL_GAP + 16. * 2.)
-            + (label + GROUP_LABEL_GAP + SLIDER_HEIGHT)
-            + 3. * GROUP_GAP;
-        assert!(CONTENT_PADDING_Y + normal + CONTENT_PADDING_BOTTOM > body_viewport);
         // 精简排序提示仍完整表达排序方式且双语可用。
         let zh = Labels::new(true);
         let en = Labels::new(false);

@@ -3220,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "async-channel",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "keyden-core",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

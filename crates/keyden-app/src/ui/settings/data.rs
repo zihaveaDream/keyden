@@ -1,6 +1,7 @@
 //! 设置页数据标签：明文备份警示、JSON/TXT 导出、导入与清空二次确认。
 //! 原生对话框与批量写入由协调者托管；本页只绘制内容并通过事件上报意图。
 
+use super::page::{cycle_confirmation, glyph, icon_tile, warning, Controls};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,41 +18,29 @@ use crate::services::vault::BatchStats;
 use crate::ui::{
     overlays,
     theme::{
-        button_border_color, button_hover_bg, danger_border_color, danger_color, danger_hover_bg,
-        danger_zone_bg_color, danger_zone_border_color, disabled_bg_color, disabled_border_color,
-        muted_color, separator_color, warning_bg_color, warning_border_color, warning_color,
-        InteractionGuard, Theme, ICON_FONT_FAMILY, TEXT_FONT_FAMILY,
+        button_hover_bg, danger_color, danger_hover_bg, danger_zone_bg_color, muted_color,
+        separator_color, success_color, InteractionGuard, Theme, TEXT_FONT_FAMILY,
     },
 };
 
 /// 面板字体族：统一引用主题的微软雅黑常量。
 const FONT_FAMILY: &str = TEXT_FONT_FAMILY;
-/// 图标字体族：仅用于警示图标字形。
-const ICON_FONT: &str = ICON_FONT_FAMILY;
-/// 警示图标字形。
-const ICON_WARNING: &str = "\u{e7ba}";
 /// 正文字号。
 const FONT_SIZE: f32 = 13.;
 /// 正文行高。
 const LINE_HEIGHT: f32 = 18.;
 /// 卡片圆角。
 const CARD_RADIUS: f32 = 12.;
-/// 卡片内边距。
-const CARD_PADDING: f32 = 12.;
 /// 正文左右内边距。
 const CONTENT_PADDING_X: f32 = 12.;
 /// 正文上下内边距。
 const CONTENT_PADDING_Y: f32 = 12.;
 /// 正文底部留白，保证最后一个动作完整滚入视口。
 const CONTENT_PADDING_BOTTOM: f32 = 16.;
-/// 按钮高度。
-const BUTTON_HEIGHT: f32 = 32.;
-/// 按钮圆角。
-const BUTTON_RADIUS: f32 = 9.;
 /// 控件间距。
 const GAP: f32 = 8.;
 /// 风险区块与普通操作之间的间距。
-const ZONE_GAP: f32 = 12.;
+const ZONE_GAP: f32 = 16.;
 
 /// 数据页对外事件；不派生 Debug，避免输出含密钥的 Token。
 pub enum DataEvent {
@@ -70,6 +59,7 @@ struct Labels {
     export_json: &'static str,
     export_txt: &'static str,
     import_file: &'static str,
+    descriptions: [&'static str; 3],
     danger_title: &'static str,
     clear_all: &'static str,
     clear_confirm_title: &'static str,
@@ -87,12 +77,17 @@ impl Labels {
         if zh {
             Self {
                 warning: "明文备份包含密钥，请妥善保管",
-                export_json: "导出 JSON",
-                export_txt: "导出 TXT",
-                import_file: "导入文件…",
+                export_json: "导出完整备份",
+                export_txt: "导出验证器链接",
+                import_file: "导入账户",
+                descriptions: [
+                    "JSON · 保留账户、标签和置顶信息",
+                    "TXT · 用于迁移到其他验证器",
+                    "JSON / TXT · 按密钥去重，保留原账户",
+                ],
                 danger_title: "危险操作",
-                clear_all: "清空全部数据",
-                clear_confirm_title: "清空全部数据？",
+                clear_all: "清空本地账户",
+                clear_confirm_title: "清空本地账户？",
                 clear_confirm_body:
                     "将删除全部本地账户。普通推送会保留非空远端备份；强制推送会覆盖远端。",
                 cancel: "取消",
@@ -105,12 +100,17 @@ impl Labels {
         } else {
             Self {
                 warning: "Plaintext backups contain secrets.",
-                export_json: "Export JSON",
-                export_txt: "Export TXT",
-                import_file: "Import File…",
+                export_json: "Export full backup",
+                export_txt: "Export authenticator links",
+                import_file: "Import accounts",
+                descriptions: [
+                    "JSON · Accounts, labels and pins",
+                    "TXT · Use in other authenticators",
+                    "JSON / TXT · Keep local accounts and skip duplicate keys",
+                ],
                 danger_title: "Danger zone",
-                clear_all: "Clear All Data",
-                clear_confirm_title: "Clear all data?",
+                clear_all: "Clear local accounts",
+                clear_confirm_title: "Clear local accounts?",
                 clear_confirm_body: "All local accounts will be deleted. A normal push protects a non-empty remote backup. Force push overwrites it.",
                 cancel: "Cancel",
                 saved: "Saved",
@@ -120,6 +120,29 @@ impl Labels {
                 clear_failed: "Clear failed, please try again",
             }
         }
+    }
+}
+
+fn matches_clear_target(current: &Arc<Vault>, shown: &Arc<Vault>) -> bool {
+    Arc::ptr_eq(current, shown) && !current.tokens.is_empty()
+}
+
+fn clear_body(count: usize, zh: bool, changed: bool) -> String {
+    let impact = Labels::new(zh).clear_confirm_body;
+    if zh {
+        let notice = if changed {
+            "账户已变化，请重新确认。"
+        } else {
+            ""
+        };
+        format!("{notice}当前共 {count} 个账户。{impact}")
+    } else {
+        let notice = if changed {
+            "Accounts changed. Confirm again. "
+        } else {
+            ""
+        };
+        format!("{notice}Local accounts: {count}. {impact}")
     }
 }
 
@@ -480,7 +503,11 @@ pub struct DataView {
     dark: bool,
     zh: bool,
     focus_handle: FocusHandle,
-    return_focus: Option<FocusHandle>,
+    pub(super) controls: Controls,
+    pub(super) scale: f32,
+    confirm_focus: [FocusHandle; 2],
+    changed: bool,
+    reset_focus: bool,
     machine: Machine,
 }
 
@@ -501,6 +528,7 @@ impl DataView {
     /// 创建设置数据页视图。
     pub fn new(
         vault: Arc<Vault>,
+        scale: f32,
         theme: Theme,
         dark: bool,
         zh: bool,
@@ -512,7 +540,19 @@ impl DataView {
             dark,
             zh,
             focus_handle: cx.focus_handle(),
-            return_focus: None,
+            scale,
+            controls: Controls::new(
+                &[
+                    "data-export-json",
+                    "data-export-txt",
+                    "data-import",
+                    "data-clear",
+                ],
+                cx,
+            ),
+            confirm_focus: [cx.focus_handle(), cx.focus_handle()],
+            changed: false,
+            reset_focus: false,
             machine: Machine::new(),
         }
     }
@@ -609,16 +649,41 @@ impl DataView {
         }
     }
 
-    /// 打开清空二次确认并聚焦本页以接收 Esc。
+    /// 即使账户数相同，新快照也使上次确认失效。
+    pub(super) fn vault_changed(&mut self, vault: Arc<Vault>, cx: &mut Context<Self>) {
+        if self.modal_open() && !Arc::ptr_eq(&self.vault, &vault) {
+            self.changed = true;
+            self.reset_focus = true;
+            if vault.tokens.is_empty() {
+                self.machine.cancel_clear_confirm();
+            }
+        }
+        self.vault = vault;
+        cx.notify();
+    }
+
+    /// 打开清空二次确认，默认聚焦取消。
     fn open_clear_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.machine.open_clear_confirm() {
-            window.focus(&self.focus_handle, cx);
+        if !self.vault.tokens.is_empty() && self.machine.open_clear_confirm() {
+            self.changed = false;
+            window.focus(&self.confirm_focus[0], cx);
             cx.notify();
         }
     }
 
     /// 确认框取消或确认：取消只恢复空闲，确认后才发 Clear。
-    fn on_confirm_clear(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+    fn on_confirm_clear(
+        &mut self,
+        confirmed: bool,
+        shown: &Arc<Vault>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.modal_open() || !matches_clear_target(&self.vault, shown) {
+            return;
+        }
+        self.controls
+            .focus(self.controls.handle("data-clear"), window, cx);
         if confirmed {
             if let Some(event) = self.machine.confirm_clear() {
                 cx.emit(event);
@@ -629,88 +694,112 @@ impl DataView {
         }
     }
 
-    /// 仅清空确认展示时拦截 Esc，按取消处理且不写盘。
-    /// 记录设置标签栏的返回焦点，供 Tab 从数据页回到标签栏。
-    pub(super) fn set_return_focus(&mut self, handle: FocusHandle) {
-        self.return_focus = Some(handle);
-    }
-
-    /// 标签聚焦后按 Tab 进入数据页（本页内容作为一个焦点区域）。
-    pub(super) fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held {
+        if !self.modal_open() {
             return;
         }
-        let key = event.keystroke.key.as_str();
-        if key == "tab" && !self.machine.busy() && self.focus_handle.is_focused(window) {
-            cx.stop_propagation();
-            if let Some(handle) = self.return_focus.as_ref() {
-                window.focus(handle, cx);
+        match event.keystroke.key.as_str() {
+            "tab" => {
+                cx.stop_propagation();
+                if !event.is_held {
+                    cycle_confirmation(&self.confirm_focus, window, cx);
+                }
             }
-            return;
-        }
-        if key != "escape" {
-            return;
-        }
-        if self.machine.escape() {
-            cx.stop_propagation();
-            cx.notify();
+            "escape" => {
+                cx.stop_propagation();
+                if !event.is_held && self.machine.escape() {
+                    self.controls
+                        .focus(self.controls.handle("data-clear"), window, cx);
+                    cx.notify();
+                }
+            }
+            _ => {}
         }
     }
 
-    /// 32 高按钮；危险按钮使用独立危险色，禁用时改用可读的中性底色与文字。
+    /// 单个操作行的说明和标题共用可点击区域。
     fn action_button(
         &self,
         id: &'static str,
         label: &'static str,
-        danger: bool,
+        description: Option<&'static str>,
         busy: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let dark = self.dark;
         let theme = self.theme;
-        let (bg, text, border) = if busy {
-            (
-                disabled_bg_color(dark),
-                muted_color(dark),
-                disabled_border_color(dark),
-            )
-        } else if danger {
-            (theme.card, danger_color(dark), danger_border_color(dark))
-        } else {
-            (theme.input, theme.text, button_border_color(dark))
+        let danger = description.is_none();
+        let high = theme.high_contrast();
+        let muted = if high { theme.text } else { muted_color(dark) };
+        let (symbol, ink) = match id {
+            "data-export-json" => ("\u{e896}", theme.accent),
+            "data-export-txt" => ("\u{e71b}", theme.accent),
+            "data-import" => ("\u{e898}", theme.accent),
+            _ => ("\u{e74d}", danger_color(dark)),
         };
-        let button = div()
-            .id(id)
+        let ink = if busy || high { muted } else { ink };
+        let text = if danger || busy { ink } else { theme.text };
+        let detail = match description {
+            Some(detail) => detail.to_owned(),
+            None if self.zh => format!("当前共 {} 个本地账户", self.vault.tokens.len()),
+            None => format!("Local accounts: {}", self.vault.tokens.len()),
+        };
+        let button = self
+            .controls
+            .button(id, !busy, theme.accent)
             .occlude()
-            .h(px(BUTTON_HEIGHT))
+            .flex_none()
             .w_full()
-            .px(px(12.))
             .flex()
             .items_center()
-            .justify_center()
-            .rounded(px(BUTTON_RADIUS))
-            .border_1()
-            .border_color(rgba(border))
-            .bg(rgba(bg))
-            .font_family(FONT_FAMILY)
-            .text_size(px(FONT_SIZE))
-            .font_weight(if danger && !busy {
-                gpui::FontWeight::BOLD
-            } else {
-                gpui::FontWeight::NORMAL
+            .min_h(px(68. * self.scale))
+            .px(px(12.))
+            .py(px(12.))
+            .gap(px(12.))
+            .rounded(px(CARD_RADIUS))
+            .when(high, |d| d.border_color(rgba(theme.text)))
+            .when(danger && !high && !busy, |d| {
+                d.bg(rgba(danger_zone_bg_color(dark)))
             })
-            .text_color(rgba(text))
-            .child(div().min_w_0().truncate().child(label));
+            .child(icon_tile(theme, self.scale, symbol, ink, 32.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgba(text))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .text_size(px(12. * self.scale))
+                            .line_height(px(18. * self.scale))
+                            .text_color(rgba(muted))
+                            .child(detail),
+                    ),
+            )
+            .child(glyph(
+                "\u{e76c}",
+                12. * self.scale,
+                if danger { ink } else { muted },
+            ));
         if busy {
             button.cursor(CursorStyle::Arrow)
         } else {
             let mut button = button.cursor(CursorStyle::PointingHand);
-            if danger {
+            if theme.high_contrast() {
+                button = button.hover(move |style| style.border_color(rgba(theme.accent)));
+            } else if danger {
                 let hover = danger_hover_bg(dark);
                 button = button.hover(move |style| style.bg(rgba(hover)));
             } else {
@@ -723,131 +812,109 @@ impl DataView {
         }
     }
 
-    fn warning_banner(&self, text: &'static str) -> Div {
-        let ink = warning_color(self.dark);
+    fn section_label(&self, label: &'static str, color: u32) -> Div {
         div()
             .flex_none()
             .w_full()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(8.))
-            .p(px(10.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgba(warning_border_color(self.dark)))
-            .bg(rgba(warning_bg_color(self.dark)))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(ICON_FONT)
-                    .text_size(px(FONT_SIZE))
-                    .line_height(px(LINE_HEIGHT))
-                    .text_color(rgba(ink))
-                    .child(ICON_WARNING),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(px(FONT_SIZE))
-                    .line_height(px(LINE_HEIGHT))
-                    .text_color(rgba(ink))
-                    .child(text),
-            )
+            .px(px(4.))
+            .whitespace_normal()
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(rgba(color))
+            .text_size(px(13. * self.scale))
+            .line_height(px(20. * self.scale))
+            .child(label)
     }
 }
 
 impl EventEmitter<DataEvent> for DataView {}
 
 impl Render for DataView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.reset_focus) {
+            let target = if self.modal_open() {
+                &self.confirm_focus[0]
+            } else {
+                self.controls.handle("data-import")
+            };
+            window.focus(target, cx);
+        }
         let theme = self.theme;
         let dark = self.dark;
         let zh = self.zh;
         let labels = Labels::new(zh);
         let busy = self.machine.busy();
-        let muted = muted_color(dark);
-        let success = if dark { 0x55dd94ff } else { 0x137a42ff };
-        let danger = danger_color(dark);
+        let high = theme.high_contrast();
+        let muted = if high { theme.text } else { muted_color(dark) };
+        let success = if high {
+            theme.text
+        } else {
+            success_color(dark)
+        };
+        let danger = if high { theme.text } else { danger_color(dark) };
 
-        let warning_row = self.warning_banner(labels.warning);
+        let warning_row = warning(theme, dark, self.scale, labels.warning);
 
-        let export_row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(GAP))
-            .child(div().flex_1().min_w_0().child(self.action_button(
-                "data-export-json",
-                labels.export_json,
-                false,
-                busy,
-                cx,
-                |view, _window, cx| view.choose(DialogKind::ExportJson, cx),
-            )))
-            .child(div().flex_1().min_w_0().child(self.action_button(
-                "data-export-txt",
-                labels.export_txt,
-                false,
-                busy,
-                cx,
-                |view, _window, cx| view.choose(DialogKind::ExportTxt, cx),
-            )));
-
-        let import_button = self.action_button(
-            "data-import",
-            labels.import_file,
-            false,
-            busy,
-            cx,
-            |view, _window, cx| view.choose(DialogKind::Import, cx),
-        );
-
-        let actions_card = div()
+        let mut actions_card = div()
             .flex_none()
             .w_full()
-            .p(px(CARD_PADDING))
             .rounded(px(CARD_RADIUS))
-            .when((theme.card & 0xff) != 0xff, |d| {
-                d.border_1().border_color(rgba(separator_color(dark)))
+            .when((theme.card & 0xff) != 0xff || high, |d| {
+                d.border_1().border_color(rgba(if high {
+                    theme.text
+                } else {
+                    separator_color(dark)
+                }))
             })
             .bg(rgba(theme.card))
             .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .child(export_row)
-            .child(import_button);
+            .flex_col();
+        for (index, (id, label, kind)) in [
+            (
+                "data-export-json",
+                labels.export_json,
+                DialogKind::ExportJson,
+            ),
+            ("data-export-txt", labels.export_txt, DialogKind::ExportTxt),
+            ("data-import", labels.import_file, DialogKind::Import),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 && !high {
+                actions_card = actions_card.child(
+                    div()
+                        .flex_none()
+                        .h(px(1.))
+                        .ml(px(24. + 32. * self.scale))
+                        .mr(px(12.))
+                        .bg(rgba(separator_color(dark))),
+                );
+            }
+            actions_card = actions_card.child(self.action_button(
+                id,
+                label,
+                Some(labels.descriptions[index]),
+                busy,
+                cx,
+                move |view, _, cx| view.choose(kind, cx),
+            ));
+        }
 
         let clear_button = self.action_button(
             "data-clear",
             labels.clear_all,
-            true,
-            busy,
+            None,
+            busy || self.vault.tokens.is_empty(),
             cx,
             |view, window, cx| view.open_clear_confirm(window, cx),
         );
         let danger_zone = div()
             .flex_none()
             .w_full()
-            .p(px(10.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgba(danger_zone_border_color(dark)))
-            .bg(rgba(danger_zone_bg_color(dark)))
             .flex()
             .flex_col()
             .gap(px(GAP))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgba(if busy { muted } else { danger }))
-                    .child(labels.danger_title),
-            )
+            .child(self.section_label(labels.danger_title, if busy { muted } else { danger }))
             .child(clear_button);
 
         let mut body = div()
@@ -856,6 +923,7 @@ impl Render for DataView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.controls.scroll)
             .px(px(CONTENT_PADDING_X))
             .pt(px(CONTENT_PADDING_Y))
             .pb(px(CONTENT_PADDING_BOTTOM))
@@ -863,6 +931,17 @@ impl Render for DataView {
             .flex_col()
             .gap(px(GAP))
             .child(warning_row)
+            .child(
+                self.section_label(
+                    if zh {
+                        "备份与迁移"
+                    } else {
+                        "Backup and migration"
+                    },
+                    theme.text,
+                )
+                .mt(px(8.)),
+            )
             .child(actions_card);
 
         if let Some(feedback) = self.machine.feedback.as_ref() {
@@ -877,8 +956,8 @@ impl Render for DataView {
                     .flex_none()
                     .w_full()
                     .whitespace_normal()
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(px(12. * self.scale))
+                    .line_height(px(18. * self.scale))
                     .text_color(rgba(color))
                     .child(feedback.text.clone()),
             );
@@ -900,23 +979,28 @@ impl Render for DataView {
             .flex_col()
             .track_focus(&self.focus_handle)
             .font_family(FONT_FAMILY)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(FONT_SIZE * self.scale))
+            .line_height(px(LINE_HEIGHT * self.scale))
             .text_color(rgba(theme.text))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(body);
 
         if matches!(self.machine.phase, Phase::ConfirmingClear) {
             let weak = cx.weak_entity();
+            let shown = self.vault.clone();
             let confirm = overlays::confirm(
                 labels.clear_confirm_title.to_owned(),
-                labels.clear_confirm_body.to_owned(),
+                clear_body(shown.tokens.len(), zh, self.changed),
                 labels.clear_all.to_owned(),
                 labels.cancel.to_owned(),
                 theme,
                 false,
-                move |confirmed, _window, cx| {
-                    let _ = weak.update(cx, |view, cx| view.on_confirm_clear(confirmed, cx));
+                self.scale,
+                &self.confirm_focus,
+                move |confirmed, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.on_confirm_clear(confirmed, &shown, window, cx)
+                    });
                 },
             );
             root = root.child(confirm);
@@ -1279,6 +1363,19 @@ mod tests {
     }
 
     #[test]
+    fn clear_requires_the_same_nonempty_snapshot_even_when_counts_match() {
+        let mut vault = Vault::new();
+        vault.tokens.push(token("first"));
+        let current = Arc::new(vault);
+        let old = current.clone();
+        assert!(matches_clear_target(&current, &old));
+        let updated = Arc::new(current.as_ref().clone());
+        assert!(!matches_clear_target(&updated, &old));
+        let empty = Arc::new(Vault::new());
+        assert!(!matches_clear_target(&empty, &empty));
+    }
+
+    #[test]
     fn clear_confirm_body_matches_push_semantics() {
         let zh = Labels::new(true);
         let en = Labels::new(false);
@@ -1306,12 +1403,22 @@ mod tests {
         assert_eq!(en.warning, "Plaintext backups contain secrets.");
         assert!(en.warning.ends_with('.'));
         assert!(!en.warning.contains("safe"));
-        assert_eq!(zh.export_json, "导出 JSON");
-        assert_eq!(zh.export_txt, "导出 TXT");
-        assert_eq!(zh.clear_all, "清空全部数据");
-        assert_eq!(en.export_json, "Export JSON");
-        assert_eq!(en.export_txt, "Export TXT");
-        assert_eq!(en.clear_all, "Clear All Data");
+        assert_eq!(zh.export_json, "导出完整备份");
+        assert_eq!(zh.export_txt, "导出验证器链接");
+        assert_eq!(zh.clear_all, "清空本地账户");
+        assert_eq!(en.export_json, "Export full backup");
+        assert_eq!(en.export_txt, "Export authenticator links");
+        assert_eq!(en.clear_all, "Clear local accounts");
+        for labels in [zh, en] {
+            assert!(labels.descriptions[0].contains("JSON"));
+            assert!(labels.descriptions[1].contains("TXT"));
+            assert!(
+                labels.descriptions[2].contains("TXT") && labels.descriptions[2].contains("JSON")
+            );
+        }
+        assert!(clear_body(23, true, false).contains("23 个账户"));
+        assert!(clear_body(15, true, true).contains("重新确认"));
+        assert!(clear_body(1, false, true).contains("Confirm again"));
         assert_ne!(zh.danger_title, en.danger_title);
         for (zh_text, en_text) in [
             (zh.export_failed, en.export_failed),

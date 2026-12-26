@@ -1,4 +1,4 @@
-//! 02E-3 编辑控件：仅实现新建/编辑弹层、草稿同步、实时预览与保存事件。
+//! 新建/编辑弹层、草稿同步、实时预览与保存事件。
 //! 不访问保管库，不接路由；草稿写入与失败回交给父层处理。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -6,15 +6,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gpui::prelude::*;
 use gpui::{
     div, px, relative, rgba, App, Context, CursorStyle, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, KeyDownEvent, Render, Stateful, Subscription, Task, Window,
+    Focusable, FontWeight, KeyDownEvent, Render, ScrollHandle, Stateful, Subscription, Task,
+    Window,
 };
 use keyden_core::models::{TOTPAlgorithm, Token};
 
 use super::controls::input::Input;
 use super::theme::{
-    button_border_color, button_hover_bg, disabled_bg_color, disabled_border_color, filled_accent,
-    muted_color, InteractionGuard, Theme, ICON_FONT_FAMILY, TEXT_FONT_FAMILY,
+    button_border_color, button_hover_bg, danger_color, disabled_bg_color, disabled_border_color,
+    filled_accent, mix, muted_color, InteractionGuard, Theme, ICON_FONT_FAMILY, TEXT_FONT_FAMILY,
 };
+use super::token_row::avatar;
 use crate::services::codes::grouped;
 use crate::services::draft::{Draft, DraftError};
 
@@ -24,46 +26,48 @@ const FONT_FAMILY: &str = TEXT_FONT_FAMILY;
 const ICON_FONT: &str = ICON_FONT_FAMILY;
 /// 表单输入框数量：服务商、账户、标签、密钥、周期。
 const INPUT_COUNT: usize = 5;
-/// Tab 焦点顺序中的控件总数：5 个输入框 + 位数 + 算法。
-const FOCUS_COUNT: usize = 7;
+/// 顺序：服务商、账户、标签、密钥、位数、周期、算法、取消、保存。
+const FOCUS_COUNT: usize = 9;
+const CANCEL_INDEX: usize = 7;
+const SAVE_INDEX: usize = 8;
 /// 循环选择图标（向下箭头）。
 const ICON_CYCLE: &str = "\u{e70d}";
-/// 遮罩色：黑色 40% 不透明度。
-const OVERLAY_COLOR: u32 = 0x0000_0066;
+/// 带少量主题色的半透明遮罩，与下层扫码入口区分。
+const OVERLAY_COLOR: u32 = 0x1112_2780;
 /// 弹层宽度占父层比例。
 const PANEL_WIDTH_FRACTION: f32 = 0.92;
 /// 弹层最大宽度。
-const PANEL_MAX_WIDTH: f32 = 300.;
+const PANEL_MAX_WIDTH: f32 = 308.;
 /// 弹层高度上限占父层比例。
 const PANEL_MAX_HEIGHT_FRACTION: f32 = 0.92;
 /// 弹层内边距。
-const PANEL_PADDING: f32 = 14.;
+const PANEL_PADDING: f32 = 16.;
 /// 弹层圆角。
 const PANEL_RADIUS: f32 = 12.;
 /// 标题字号。
-const TITLE_SIZE: f32 = 14.;
+const TITLE_SIZE: f32 = 16.;
 /// 字段标签字号。
-const LABEL_SIZE: f32 = 11.;
+const LABEL_SIZE: f32 = 12.;
 /// 字段高度。
 const FIELD_HEIGHT: f32 = 32.;
 /// 字段圆角。
-const FIELD_RADIUS: f32 = 8.;
+const FIELD_RADIUS: f32 = 10.;
 /// 底部按钮高度。
-const BUTTON_HEIGHT: f32 = 32.;
+const BUTTON_HEIGHT: f32 = 36.;
 /// 按钮圆角。
 const BUTTON_RADIUS: f32 = 8.;
 /// 字段与区块间距。
-const GAP: f32 = 10.;
+const GAP: f32 = 12.;
 /// 字段标签行高。
-const LABEL_LINE_HEIGHT: f32 = 14.;
+const LABEL_LINE_HEIGHT: f32 = 15.;
 /// 标题行高。
-const TITLE_LINE_HEIGHT: f32 = 18.;
+const TITLE_LINE_HEIGHT: f32 = 28.;
 /// 字段标签与控件的常规间距。
 const LABEL_GAP: f32 = 4.;
 /// 紧凑高度下的弹层内边距。
-const COMPACT_PANEL_PADDING: f32 = 10.;
+const COMPACT_PANEL_PADDING: f32 = 8.;
 /// 紧凑高度下的纵向间距。
-const COMPACT_GAP: f32 = 7.;
+const COMPACT_GAP: f32 = 5.;
 /// 紧凑高度下的标签与控件间距。
 const COMPACT_LABEL_GAP: f32 = 3.;
 /// 紧凑布局的安全余量（覆盖半透明细描边）。
@@ -113,6 +117,20 @@ fn editor_layout(viewport_height: f32) -> EditorLayout {
     }
 }
 
+/// 低于 100% 时，循环按钮与操作栏仍保留 32px 点击高度，用间距补偿。
+fn scaled_layout(viewport_height: f32, scale: f32) -> EditorLayout {
+    let mut layout = editor_layout(viewport_height / scale);
+    if scale < 1. && layout == COMPACT_LAYOUT {
+        layout.gap = 4.;
+        layout.label_gap = 2.;
+    }
+    layout
+}
+
+fn field_height(scale: f32, in_options: bool) -> f32 {
+    (FIELD_HEIGHT * scale).max(if in_options { 32. } else { 27. })
+}
+
 /// 表单主体自然高度：5 行字段（4 个输入 + 位数/周期/算法行）+ 4 个行间距 + 额外行。
 fn editor_body_height(layout: EditorLayout, extra: f32) -> f32 {
     5. * (LABEL_LINE_HEIGHT + layout.label_gap + FIELD_HEIGHT) + 4. * layout.gap + extra
@@ -130,17 +148,12 @@ fn editor_panel_height(layout: EditorLayout, extra: f32) -> f32 {
 /// 弹层遮罩颜色：紧凑模式下使用足够遮蔽的主题面板实色，
 /// 避免 92% 弹框外露出被切半的下层标题或铅笔残片；常规高度保持半透明遮罩。
 fn overlay_color(theme: Theme, compact: bool) -> u32 {
-    if compact {
+    if compact || theme.high_contrast() {
         theme.panel | 0xff
     } else {
         OVERLAY_COLOR
     }
 }
-
-/// 浅色错误文字。
-const ERROR_LIGHT: u32 = 0xb423_18ff;
-/// 深色错误文字。
-const ERROR_DARK: u32 = 0xff90_8cff;
 
 /// 编辑弹层对外事件；不派生 Debug，避免输出含密钥的 Token。
 pub enum EditorEvent {
@@ -163,6 +176,7 @@ pub struct Editor {
     dark: bool,
     high_contrast: bool,
     zh: bool,
+    scale: f32,
     preview: Option<String>,
     error: Option<DraftError>,
     save_error: Option<String>,
@@ -171,6 +185,9 @@ pub struct Editor {
     tick_task: Option<Task<()>>,
     digits_focus: FocusHandle,
     algorithm_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    save_focus: FocusHandle,
+    body_scroll: ScrollHandle,
     /// 五个输入框的观察订阅，随实体存活。
     _subscriptions: Vec<Subscription>,
 }
@@ -183,6 +200,7 @@ impl Editor {
         dark: bool,
         high_contrast: bool,
         zh: bool,
+        font_size: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -198,11 +216,34 @@ impl Editor {
             contrast,
             cx,
         );
-        let label = make_input("", &draft.label, false, dark, contrast, cx);
-        let secret = make_input("", &draft.secret, true, dark, contrast, cx);
+        let label = make_input(
+            if zh {
+                "例如：工作、个人"
+            } else {
+                "Work or personal"
+            },
+            &draft.label,
+            false,
+            dark,
+            contrast,
+            cx,
+        );
+        let secret = make_input(
+            if zh {
+                "输入或粘贴密钥"
+            } else {
+                "Type or paste a key"
+            },
+            &draft.secret,
+            true,
+            dark,
+            contrast,
+            cx,
+        );
         let period = make_input("", &draft.period, false, dark, contrast, cx);
         let mut subscriptions = Vec::with_capacity(INPUT_COUNT);
         for input in [&issuer, &account, &label, &secret, &period] {
+            input.update(cx, |input, _| input.set_font_size(font_size));
             subscriptions.push(cx.observe(input, |this, _input, cx| {
                 this.sync_from_inputs(cx);
             }));
@@ -220,6 +261,7 @@ impl Editor {
             dark,
             high_contrast,
             zh,
+            scale: font_size as f32 / 13.,
             preview,
             error,
             save_error: None,
@@ -228,6 +270,9 @@ impl Editor {
             tick_task: None,
             digits_focus: cx.focus_handle(),
             algorithm_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
+            save_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         editor.tick_task = Some(Self::spawn_tick(cx));
@@ -254,6 +299,7 @@ impl Editor {
             }
         } else {
             self.tick_task = None;
+            self.preview = None;
         }
         cx.notify();
     }
@@ -317,6 +363,9 @@ impl Editor {
 
     /// 用当前时间重算预览码与错误；返回状态是否变化。
     fn refresh_preview(&mut self) -> bool {
+        if !self.visible {
+            return false;
+        }
         let (preview, error) = evaluate_preview(&self.draft, self.is_new, keyden_core::unix_now());
         let changed = self.preview != preview || self.error != error;
         self.preview = preview;
@@ -385,7 +434,7 @@ impl Editor {
         .any(|input| input.read(cx).composing())
     }
 
-    /// Tab 顺序：服务商、账户名、标签、密钥、位数、周期、算法。
+    /// 由真实焦点计算下一项，鼠标点击后仍按视觉顺序切换。
     fn focused_control_index(&self, window: &Window, cx: &App) -> Option<usize> {
         let input = [
             &self.issuer,
@@ -409,6 +458,10 @@ impl Editor {
             Some(4)
         } else if self.algorithm_focus.is_focused(window) {
             Some(6)
+        } else if self.cancel_focus.is_focused(window) {
+            Some(CANCEL_INDEX)
+        } else if self.save_focus.is_focused(window) {
+            Some(SAVE_INDEX)
         } else {
             None
         }
@@ -423,8 +476,13 @@ impl Editor {
             3 => self.secret.read(cx).focus_handle(cx),
             4 => self.digits_focus.clone(),
             5 => self.period.read(cx).focus_handle(cx),
-            _ => self.algorithm_focus.clone(),
+            6 => self.algorithm_focus.clone(),
+            CANCEL_INDEX => self.cancel_focus.clone(),
+            _ => self.save_focus.clone(),
         };
+        if index < CANCEL_INDEX {
+            self.body_scroll.scroll_to_item(index.min(4));
+        }
         window.focus(&focus_handle, cx);
     }
 
@@ -464,21 +522,28 @@ impl Editor {
                 self.refresh_preview();
                 cx.emit(EditorEvent::Save(token));
             }
-            Err(_) => {
+            Err(error) => {
                 self.refresh_preview();
+                let row = match error {
+                    DraftError::InvalidSecret | DraftError::EmptySecret => 3,
+                    DraftError::InvalidDigits | DraftError::InvalidPeriod => 5,
+                };
+                self.body_scroll.scroll_to_item(row);
                 cx.notify();
             }
         }
     }
 
-    /// 键盘处理：Esc 取消，Enter 非输入法组合时保存，Tab/Shift-Tab 在五个输入框与位数/算法按钮间循环。
+    /// Tab 仅在弹层中循环。取消和保存沿用 GPUI 自带的键盘点击事件。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.is_held {
             return;
         }
         match event.keystroke.key.as_str() {
             "escape" => self.escape(cx),
-            "enter" => {
+            "enter"
+                if !self.cancel_focus.is_focused(window) && !self.save_focus.is_focused(window) =>
+            {
                 cx.stop_propagation();
                 if !self.any_composing(cx) {
                     self.request_save(cx);
@@ -486,15 +551,87 @@ impl Editor {
             }
             "tab" => {
                 cx.stop_propagation();
+                if self.any_composing(cx) || self.busy {
+                    return;
+                }
                 let current = self.focused_control_index(window, cx);
-                let next = next_focus_index(current, FOCUS_COUNT, event.keystroke.modifiers.shift);
+                let count = if save_enabled(&self.draft, self.busy) {
+                    FOCUS_COUNT
+                } else {
+                    SAVE_INDEX
+                };
+                let next = next_focus_index(current, count, event.keystroke.modifiers.shift);
                 self.focus_control(next, window, cx);
             }
             _ => {}
         }
     }
 
-    /// 字段容器：11 号弱化标签 + 控件，不参与纵向压缩。
+    fn avatar_fallback(&self) -> &str {
+        if !self.draft.label.is_empty() {
+            &self.draft.label
+        } else if !self.draft.account.is_empty() {
+            &self.draft.account
+        } else {
+            "Unknown"
+        }
+    }
+
+    /// 空白新建表单使用账户图标；录入身份后切换为列表中的同款头像。
+    fn identity_mark(&self) -> Div {
+        let theme = self.theme;
+        let size = TITLE_LINE_HEIGHT * self.scale;
+        if self.is_new
+            && self.draft.issuer.trim().is_empty()
+            && self.draft.account.trim().is_empty()
+            && self.draft.label.trim().is_empty()
+        {
+            return div()
+                .flex_none()
+                .size(px(size))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(if self.high_contrast {
+                    theme.card
+                } else {
+                    mix(theme.card, theme.accent, 0.12)
+                }))
+                .when(self.high_contrast, |tile| {
+                    tile.border_1().border_color(rgba(theme.text))
+                })
+                .font_family(ICON_FONT)
+                .text_size(px(15. * self.scale))
+                .text_color(rgba(if self.high_contrast {
+                    theme.text
+                } else {
+                    theme.accent
+                }))
+                .child("\u{e77b}");
+        }
+        avatar(
+            &self.draft.issuer,
+            self.avatar_fallback(),
+            size,
+            theme,
+            self.dark,
+            self.high_contrast,
+        )
+    }
+
+    fn validation_note(&self, error: DraftError) -> Div {
+        div()
+            .flex_none()
+            .w_full()
+            .whitespace_normal()
+            .text_size(px(12. * self.scale))
+            .line_height(px(ERROR_ROW_HEIGHT * self.scale))
+            .text_color(rgba(error_color(self.theme, self.dark, self.high_contrast)))
+            .child(error_message(error, self.zh))
+    }
+
+    /// 字段标签和控件不参与纵向压缩。
     fn field(&self, label: &'static str, control: impl IntoElement, label_gap: f32) -> Div {
         div()
             .flex_none()
@@ -505,15 +642,20 @@ impl Editor {
             .child(
                 div()
                     .w_full()
-                    .text_size(px(LABEL_SIZE))
-                    .line_height(px(LABEL_LINE_HEIGHT))
-                    .text_color(rgba(muted_color(self.dark)))
+                    .text_size(px(LABEL_SIZE * self.scale))
+                    .line_height(px(LABEL_LINE_HEIGHT * self.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(if self.high_contrast {
+                        self.theme.text
+                    } else {
+                        muted_color(self.dark)
+                    }))
                     .child(label),
             )
             .child(control)
     }
 
-    /// 32 高圆角 8 的输入框外壳，聚焦时边框使用强调色。
+    /// 保存期间实体保留，显示只读副本以锁定本次提交内容。
     fn input_box(&self, input: &Entity<Input>, window: &Window, cx: &mut Context<Self>) -> Div {
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         let border = if focused {
@@ -525,7 +667,7 @@ impl Editor {
         };
         div()
             .w_full()
-            .h(px(FIELD_HEIGHT))
+            .h(px(field_height(self.scale, input == &self.period)))
             .px(px(8.))
             .flex()
             .items_center()
@@ -533,10 +675,18 @@ impl Editor {
             .bg(rgba(self.theme.input))
             .border_1()
             .border_color(rgba(border))
-            .child(input.clone())
+            .when(!self.busy, |field| field.child(input.clone()))
+            .when(self.busy, |field| {
+                let text = if input == &self.secret {
+                    "••••••••".to_owned()
+                } else {
+                    input.read(cx).text().to_owned()
+                };
+                field.child(div().min_w_0().truncate().child(text))
+            })
     }
 
-    /// 32 高圆角 8 的循环选择按钮：显示当前值、可循环图标、悬停与键盘焦点反馈。
+    /// 循环选择按钮：显示当前值、可循环图标、悬停与键盘焦点反馈。
     fn cycle_button(
         &self,
         id: &'static str,
@@ -560,7 +710,7 @@ impl Editor {
             .id(id)
             .occlude()
             .w_full()
-            .h(px(FIELD_HEIGHT))
+            .h(px(field_height(self.scale, true)))
             .flex()
             .items_center()
             .justify_center()
@@ -569,14 +719,18 @@ impl Editor {
             .bg(rgba(self.theme.input))
             .border_1()
             .border_color(rgba(border))
-            .text_size(px(13.))
+            .text_size(px(13. * self.scale))
             .text_color(rgba(self.theme.text))
             .cursor(CursorStyle::PointingHand)
             .track_focus(focus)
             .tab_index(tab_index)
             .hover(move |style| style.bg(rgba(hover)))
             .active(|style| style.opacity(0.88))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event, window, cx| {
+                // 键盘由方向键和 Space 的 key-down 处理，避免 GPUI key-up 再切换一次。
+                if matches!(event, gpui::ClickEvent::Keyboard(_)) || this.busy {
+                    return;
+                }
                 window.focus(&focus_handle, cx);
                 on_click(this, cx);
             }))
@@ -587,7 +741,7 @@ impl Editor {
                     .flex()
                     .items_center()
                     .font_family(ICON_FONT)
-                    .text_size(px(10.))
+                    .text_size(px(10. * self.scale))
                     .text_color(rgba(muted_color(self.dark)))
                     .child(ICON_CYCLE),
             )
@@ -601,9 +755,10 @@ impl Render for Editor {
         let theme = self.theme;
         let dark = self.dark;
         let labels = Labels::new(self.zh);
-        let layout = editor_layout(window.viewport_size().height.as_f32());
-        let scrim = overlay_color(theme, layout == COMPACT_LAYOUT);
-        let label_gap = layout.label_gap;
+        let scale = self.scale;
+        let layout = scaled_layout(window.viewport_size().height.as_f32(), scale);
+        let scrim = overlay_color(theme, layout != NORMAL_LAYOUT);
+        let label_gap = layout.label_gap * scale;
         let digits_focused = self.digits_focus.is_focused(window);
         let algorithm_focused = self.algorithm_focus.is_focused(window);
         let digits_button = self
@@ -647,9 +802,10 @@ impl Render for Editor {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(layout.gap))
+            .gap(px(layout.gap * scale))
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .child(self.field(
                 labels.issuer,
                 self.input_box(&self.issuer, window, cx),
@@ -665,11 +821,19 @@ impl Render for Editor {
                 self.input_box(&self.label, window, cx),
                 label_gap,
             ))
-            .child(self.field(
-                labels.secret,
-                self.input_box(&self.secret, window, cx),
-                label_gap,
-            ))
+            .child(
+                self.field(
+                    labels.secret,
+                    self.input_box(&self.secret, window, cx),
+                    label_gap,
+                )
+                .when_some(
+                    self.error.filter(|e| {
+                        matches!(e, DraftError::EmptySecret | DraftError::InvalidSecret)
+                    }),
+                    |field, error| field.child(self.validation_note(error)),
+                ),
+            )
             .child(
                 div()
                     .flex_none()
@@ -677,7 +841,7 @@ impl Render for Editor {
                     .flex()
                     .flex_row()
                     .items_start()
-                    .gap(px(8.))
+                    .gap(px(8. * scale))
                     .child(div().flex_1().min_w_0().child(self.field(
                         labels.digits,
                         digits_button,
@@ -706,38 +870,39 @@ impl Render for Editor {
                     .justify_between()
                     .gap(px(8.))
                     .px(px(10.))
-                    .py(px(PREVIEW_PADDING_Y))
+                    .py(px(PREVIEW_PADDING_Y * scale))
                     .rounded(px(FIELD_RADIUS))
-                    .bg(rgba(theme.code))
+                    .bg(rgba(if self.high_contrast {
+                        theme.code
+                    } else {
+                        mix(theme.card, theme.accent, 0.08)
+                    }))
                     .child(
                         div()
-                            .text_size(px(LABEL_SIZE))
-                            .line_height(px(16.))
-                            .text_color(rgba(muted_color(dark)))
+                            .text_size(px(LABEL_SIZE * scale))
+                            .line_height(px(16. * scale))
+                            .text_color(rgba(if self.high_contrast {
+                                theme.text
+                            } else {
+                                muted_color(dark)
+                            }))
                             .child(labels.current_code),
                     )
                     .child(
                         div()
                             .flex_none()
                             .font_family(FONT_FAMILY)
-                            .text_size(px(PREVIEW_CODE_SIZE))
-                            .line_height(px(PREVIEW_LINE_HEIGHT))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(PREVIEW_CODE_SIZE * scale))
+                            .line_height(px(PREVIEW_LINE_HEIGHT * scale))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(rgba(theme.text))
                             .child(preview),
                     ),
             );
-        } else if let Some(error) = self.error {
-            body = body.child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_size(px(12.))
-                    .line_height(px(ERROR_ROW_HEIGHT))
-                    .text_color(rgba(error_color(theme, dark, self.high_contrast)))
-                    .child(error_message(error, self.zh)),
-            );
+        } else if let Some(error @ (DraftError::InvalidPeriod | DraftError::InvalidDigits)) =
+            self.error
+        {
+            body = body.child(self.validation_note(error));
         }
 
         let save_disabled = !save_enabled(&self.draft, self.busy);
@@ -746,7 +911,7 @@ impl Render for Editor {
         } else {
             button_border_color(dark)
         };
-        let (cancel_bg, cancel_text, cancel_border) = if self.busy {
+        let (cancel_bg, cancel_text, cancel_border) = if self.busy && !self.high_contrast {
             (
                 disabled_bg_color(dark),
                 muted_color(dark),
@@ -758,9 +923,10 @@ impl Render for Editor {
         let cancel_button = div()
             .id("editor-cancel")
             .occlude()
+            .flex_1()
             .min_w(px(60.))
-            .h(px(BUTTON_HEIGHT))
-            .px(px(14.))
+            .h(px((32. * scale).max(32.)))
+            .px(px(12.))
             .flex()
             .items_center()
             .justify_center()
@@ -768,18 +934,22 @@ impl Render for Editor {
             .bg(rgba(cancel_bg))
             .border_1()
             .border_color(rgba(cancel_border))
-            .text_size(px(12.))
+            .text_size(px(13. * scale))
             .text_color(rgba(cancel_text))
             .when(self.busy, |d| d.cursor(CursorStyle::Arrow))
             .when(!self.busy, |d| {
                 let hover = button_hover_bg(dark);
-                d.cursor(CursorStyle::PointingHand)
+                d.track_focus(&self.cancel_focus)
+                    .focus_visible(|style| style.border_2().border_color(rgba(theme.accent)))
+                    .cursor(CursorStyle::PointingHand)
                     .hover(move |style| style.bg(rgba(hover)))
                     .active(|style| style.opacity(0.88))
                     .on_click(cx.listener(|this, _, _window, cx| this.cancel(cx)))
             })
             .child(labels.cancel);
-        let (save_bg, save_border, save_foreground) = if save_disabled {
+        let (save_bg, save_border, save_foreground) = if save_disabled && self.high_contrast {
+            (theme.input, theme.text, theme.text)
+        } else if save_disabled {
             (
                 disabled_bg_color(dark),
                 disabled_border_color(dark),
@@ -802,8 +972,9 @@ impl Render for Editor {
         let save_button = div()
             .id("editor-save")
             .occlude()
+            .flex_1()
             .min_w(px(72.))
-            .h(px(BUTTON_HEIGHT))
+            .h(px((BUTTON_HEIGHT * scale).max(32.)))
             .px(px(16.))
             .flex()
             .items_center()
@@ -812,15 +983,26 @@ impl Render for Editor {
             .border_1()
             .border_color(rgba(save_border))
             .bg(rgba(save_bg))
-            .text_size(px(12.))
+            .text_size(px(13. * scale))
             .font_weight(FontWeight::BOLD)
             .text_color(rgba(save_foreground))
             .when(save_disabled, |d| d.cursor(CursorStyle::Arrow))
             .when(!save_disabled, |d| {
-                d.cursor(CursorStyle::PointingHand)
+                d.track_focus(&self.save_focus)
+                    .focus_visible(|style| style.border_2().border_color(rgba(save_foreground)))
+                    .cursor(CursorStyle::PointingHand)
                     .hover(|style| style.opacity(0.92))
                     .active(|style| style.opacity(0.88))
                     .on_click(cx.listener(|this, _, _window, cx| this.request_save(cx)))
+            })
+            .gap(px(6.))
+            .when(!self.busy, |button| {
+                button.child(
+                    div()
+                        .font_family(ICON_FONT)
+                        .text_size(px(13. * scale))
+                        .child("\u{e73e}"),
+                )
             })
             .child(save_label);
         let buttons = div()
@@ -843,8 +1025,8 @@ impl Render for Editor {
                     div()
                         .w_full()
                         .whitespace_normal()
-                        .text_size(px(12.))
-                        .line_height(px(ERROR_ROW_HEIGHT))
+                        .text_size(px(12. * scale))
+                        .line_height(px(ERROR_ROW_HEIGHT * scale))
                         .text_color(rgba(error_color(theme, dark, self.high_contrast)))
                         .child(message),
                 )
@@ -864,30 +1046,34 @@ impl Render for Editor {
             .items_center()
             .justify_center()
             .font_family(FONT_FAMILY)
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .text_size(px(13. * scale))
+            .line_height(px(18. * scale))
             .text_color(rgba(theme.text))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
                     .w(relative(PANEL_WIDTH_FRACTION))
-                    .max_w(px(PANEL_MAX_WIDTH))
+                    .max_w(px(PANEL_MAX_WIDTH * scale))
                     .max_h(relative(PANEL_MAX_HEIGHT_FRACTION))
-                    .p(px(layout.panel_padding))
+                    .p(px(layout.panel_padding * scale))
                     .rounded(px(PANEL_RADIUS))
-                    .when((theme.card & 0xff) != 0xff, |d| {
-                        d.border_1().border_color(rgba(button_border_color(dark)))
+                    .when(self.high_contrast || (theme.card & 0xff) != 0xff, |d| {
+                        d.border_1().border_color(rgba(enabled_border))
                     })
                     .bg(rgba(theme.card))
                     .flex()
                     .flex_col()
-                    .gap(px(layout.gap))
+                    .gap(px(layout.gap * scale))
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(TITLE_SIZE))
-                            .line_height(px(TITLE_LINE_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .gap(px(GAP))
+                            .text_size(px(TITLE_SIZE * scale))
+                            .line_height(px(TITLE_LINE_HEIGHT * scale))
                             .font_weight(FontWeight::BOLD)
+                            .child(self.identity_mark())
                             .text_color(rgba(theme.text))
                             .child(title_text(self.is_new, self.zh)),
                     )
@@ -1062,10 +1248,8 @@ fn error_message(error: DraftError, zh: bool) -> &'static str {
 fn error_color(theme: Theme, dark: bool, high_contrast: bool) -> u32 {
     if high_contrast {
         theme.text
-    } else if dark {
-        ERROR_DARK
     } else {
-        ERROR_LIGHT
+        danger_color(dark)
     }
 }
 
@@ -1405,20 +1589,26 @@ mod tests {
     fn high_contrast_error_uses_theme_text() {
         let theme = crate::ui::theme::palette(false, false);
         assert_eq!(error_color(theme, false, true), theme.text);
-        assert_eq!(error_color(theme, false, false), ERROR_LIGHT);
-        assert_eq!(error_color(theme, true, false), ERROR_DARK);
+        assert_eq!(error_color(theme, false, false), danger_color(false));
+        assert_eq!(error_color(theme, true, false), danger_color(true));
     }
 
     #[test]
     fn focus_cycle_includes_digits_and_algorithm() {
-        assert_eq!(FOCUS_COUNT, 7);
+        assert_eq!(FOCUS_COUNT, 9);
         assert_eq!(next_focus_index(Some(3), FOCUS_COUNT, false), 4);
         assert_eq!(next_focus_index(Some(4), FOCUS_COUNT, false), 5);
-        assert_eq!(next_focus_index(Some(6), FOCUS_COUNT, false), 0);
-        assert_eq!(next_focus_index(Some(0), FOCUS_COUNT, true), 6);
+        assert_eq!(next_focus_index(Some(6), FOCUS_COUNT, false), CANCEL_INDEX);
+        assert_eq!(
+            next_focus_index(Some(CANCEL_INDEX), FOCUS_COUNT, false),
+            SAVE_INDEX
+        );
+        assert_eq!(next_focus_index(Some(SAVE_INDEX), FOCUS_COUNT, false), 0);
+        assert_eq!(next_focus_index(Some(0), FOCUS_COUNT, true), SAVE_INDEX);
+        assert_eq!(next_focus_index(Some(CANCEL_INDEX), SAVE_INDEX, false), 0);
         assert_eq!(next_focus_index(Some(5), FOCUS_COUNT, true), 4);
         assert_eq!(next_focus_index(None, FOCUS_COUNT, false), 0);
-        assert_eq!(next_focus_index(None, FOCUS_COUNT, true), 6);
+        assert_eq!(next_focus_index(None, FOCUS_COUNT, true), SAVE_INDEX);
         for index in 0..FOCUS_COUNT {
             let forward = next_focus_index(Some(index), FOCUS_COUNT, false);
             let backward = next_focus_index(Some(forward), FOCUS_COUNT, true);
@@ -1453,6 +1643,26 @@ mod tests {
             assert!(label >= 4.5, "dark={dark} label={label}");
             let preview = contrast_ratio(theme.code | 0xff, theme.text);
             assert!(preview >= 4.5, "dark={dark} preview={preview}");
+        }
+    }
+
+    #[test]
+    fn minimum_font_sizes_keep_all_empty_form_controls_visible() {
+        for font in 11..=17 {
+            let scale = font as f32 / 13.;
+            let height = (400. * scale).round();
+            let layout = scaled_layout(height, scale);
+            let fields = 4. * field_height(scale, false) + field_height(scale, true);
+            let fixed = (2. * layout.panel_padding
+                + TITLE_LINE_HEIGHT
+                + 6. * layout.gap
+                + 5. * (LABEL_LINE_HEIGHT + layout.label_gap))
+                * scale
+                + (BUTTON_HEIGHT * scale).max(32.);
+            assert!(
+                fields + fixed + COMPACT_SAFETY <= height * PANEL_MAX_HEIGHT_FRACTION,
+                "font={font}, fields={fields}, fixed={fixed}, height={height}"
+            );
         }
     }
 

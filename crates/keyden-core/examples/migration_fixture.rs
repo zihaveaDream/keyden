@@ -38,6 +38,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // 生成账户：分组序号 i/5，序号从 0 起，周期按 1/15/30/60/3600 循环
     let periods: [i32; 5] = [1, 15, 30, 60, 3600];
+    // 未指定时保留原合成库，布局和热路径采样只改变本次隔离进程生成的数据。
+    let scenario = std::env::var("KEYDEN_FIXTURE_CASE").unwrap_or_default();
+    if !matches!(scenario.as_str(), "" | "bench" | "layout") {
+        return Err("未知的合成库场景".into());
+    }
     let mut vault = Vault::new();
     for i in 0..count {
         let mut payload = b"keyden-migration-baseline:".to_vec();
@@ -50,6 +55,61 @@ fn main() -> Result<(), Box<dyn Error>> {
             &secret,
         );
         token.period = periods[i % 5];
+        if scenario == "bench" {
+            token.period = 3600;
+        } else if scenario == "layout" {
+            let row = i % 8;
+            let (issuer, label, account) = [
+                (
+                    "GitHub",
+                    "工作",
+                    "alexander.long.account.name@engineering.example.com",
+                ),
+                ("GitHub", "Personal", "alexander@example.org"),
+                (
+                    "Google",
+                    "Workspace",
+                    "a.very.long.account.name@example.com",
+                ),
+                ("Microsoft", "Admin", "admin@example.org"),
+                ("Cloudflare", "DNS", "operations@example.org"),
+                ("Northstar", "个人", "测试账户"),
+                ("Blue Studio", "Design", "designer@example.org"),
+                ("Contoso", "Sales", "sales@example.org"),
+            ][row];
+            token.issuer = issuer.to_string();
+            token.label = label.to_string();
+            token.account = if i < 8 {
+                account.to_string()
+            } else {
+                let user = account.split_once('@').map_or(account, |(name, _)| name);
+                format!("{user}+{i}@example.net")
+            };
+            if i >= 8 {
+                token.label = format!("Team {}", i / 8);
+            }
+            token.digits = [8, 7, 6][i % 3];
+            token.period = if row < 3 { 3600 } else { periods[(i + 1) % 5] };
+            if i < 3 {
+                // 使用当期真实 TOTP 构造前导零场景，禁止向日志输出密钥与验证码。
+                let now = keyden_core::unix_now();
+                let mut matched = false;
+                for salt in 0..256u16 {
+                    let mut sample = payload.clone();
+                    sample.extend_from_slice(&salt.to_be_bytes());
+                    token.secret = base32::encode(&sample);
+                    if keyden_core::otp::generate_code_for(&token, now)
+                        .is_some_and(|s| s.starts_with('0'))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err("前导零样例生成失败".into());
+                }
+            }
+        }
         vault.add_token(token)?;
     }
 

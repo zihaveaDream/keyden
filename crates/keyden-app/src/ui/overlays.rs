@@ -17,6 +17,7 @@ pub enum MenuAction {
     Edit,
     TogglePin,
     CopyCode,
+    Wait,
     CopyLink,
     CopyCommand,
     DownloadQr,
@@ -51,9 +52,9 @@ const ICON_DELETE: &str = "\u{e74d}";
 const ICON_CHECK: &str = "\u{e73e}";
 
 /// 菜单宽度。
-const MENU_WIDTH: f32 = 180.;
+const MENU_WIDTH: f32 = 266.;
 /// 菜单单行高度。
-const MENU_ROW_HEIGHT: f32 = 30.;
+const MENU_ROW_HEIGHT: f32 = 32.;
 /// 菜单行与面板左右边缘的内缩。
 const MENU_INNER_PADDING_X: f32 = 4.;
 /// 菜单行圆角。
@@ -69,7 +70,8 @@ const MENU_BORDER_WIDTH: f32 = 1.;
 /// 菜单距窗口边缘的最小留白。
 const MENU_MARGIN: f32 = 8.;
 /// 菜单条目数。
-const MENU_ITEM_COUNT: usize = 7;
+const MENU_ITEM_COUNT: usize = 8;
+const ICON_WAIT: &str = "\u{e823}";
 /// 菜单分隔区域数。
 const MENU_SEPARATOR_COUNT: usize = 2;
 /// 菜单文字字号。
@@ -136,24 +138,28 @@ fn is_dark(theme: Theme) -> bool {
     r * 0.2126 + g * 0.7152 + b * 0.0722 < 0.5
 }
 
-/// 危险色：浅色 #b42318，深色 #ff908c。
 fn danger_color(theme: Theme) -> u32 {
-    if is_dark(theme) {
-        0xff908cff
+    if theme.high_contrast() {
+        theme.text
     } else {
-        0xb42318ff
+        theme::danger_color(is_dark(theme))
     }
 }
 
 /// 次要文字色：从正文色向卡片底色混合，兼顾浅深与高对比主题。
 fn muted_text(theme: Theme) -> u32 {
-    theme::mix(theme.text, theme.card, 0.35)
+    if theme.high_contrast() {
+        theme.text
+    } else {
+        theme::muted_color(is_dark(theme))
+    }
 }
 
 /// 菜单配色集合。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MenuColors {
     text: u32,
+    warning: u32,
     icon: u32,
     danger: u32,
     hover: u32,
@@ -172,11 +178,22 @@ fn menu_colors(theme: Theme) -> MenuColors {
     let icon = theme::mix(theme.text, theme.card, 0.25);
     MenuColors {
         text: theme.text,
+        warning: if theme.high_contrast() {
+            theme.text
+        } else {
+            theme::warning_color(dark)
+        },
         icon,
         danger,
         hover: theme::with_alpha(theme.accent, hover_alpha),
         danger_hover: theme::with_alpha(danger, hover_alpha),
-        border: if dark { 0xffffff24 } else { 0x0000001f },
+        border: if theme.high_contrast() {
+            theme.text
+        } else if dark {
+            0xffffff24
+        } else {
+            0x0000001f
+        },
         separator: if dark { 0xffffff1a } else { 0x00000014 },
         shadow: if dark { 0x00000073 } else { 0x1d1d2b29 },
         checked: theme.accent,
@@ -228,71 +245,62 @@ fn dialog_button_colors(
 
 /// 固定顺序与文案；置顶项按状态切换标签和图标。
 fn menu_entries(pinned: bool, zh: bool) -> [MenuEntry; MENU_ITEM_COUNT] {
+    let item = |label, glyph, action| MenuEntry {
+        label,
+        glyph,
+        action,
+        danger: action == MenuAction::Delete,
+    };
+    let text = |cn, en| if zh { cn } else { en };
     [
-        MenuEntry {
-            label: if zh { "编辑" } else { "Edit" },
-            glyph: ICON_EDIT,
-            action: MenuAction::Edit,
-            danger: false,
+        item(
+            text("复制验证码", "Copy code"),
+            ICON_COPY,
+            MenuAction::CopyCode,
+        ),
+        item(
+            text("编辑账户", "Edit account"),
+            ICON_EDIT,
+            MenuAction::Edit,
+        ),
+        if pinned {
+            item(
+                text("取消账户置顶", "Unpin account"),
+                ICON_UNPIN,
+                MenuAction::TogglePin,
+            )
+        } else {
+            item(
+                text("账户置顶", "Pin account"),
+                ICON_PIN,
+                MenuAction::TogglePin,
+            )
         },
-        MenuEntry {
-            label: if pinned {
-                if zh {
-                    "取消置顶"
-                } else {
-                    "Unpin"
-                }
-            } else if zh {
-                "置顶"
-            } else {
-                "Pin"
-            },
-            glyph: if pinned { ICON_UNPIN } else { ICON_PIN },
-            action: MenuAction::TogglePin,
-            danger: false,
-        },
-        MenuEntry {
-            label: if zh { "复制验证码" } else { "Copy Code" },
-            glyph: ICON_COPY,
-            action: MenuAction::CopyCode,
-            danger: false,
-        },
-        MenuEntry {
-            label: if zh {
-                "复制 otpauth 链接"
-            } else {
-                "Copy otpauth URL"
-            },
-            glyph: ICON_LINK,
-            action: MenuAction::CopyLink,
-            danger: false,
-        },
-        MenuEntry {
-            label: if zh {
-                "复制 CLI 命令"
-            } else {
-                "Copy CLI Command"
-            },
-            glyph: ICON_COMMAND,
-            action: MenuAction::CopyCommand,
-            danger: false,
-        },
-        MenuEntry {
-            label: if zh {
-                "下载二维码"
-            } else {
-                "Download QR Code"
-            },
-            glyph: ICON_DOWNLOAD,
-            action: MenuAction::DownloadQr,
-            danger: false,
-        },
-        MenuEntry {
-            label: if zh { "删除" } else { "Delete" },
-            glyph: ICON_DELETE,
-            action: MenuAction::Delete,
-            danger: true,
-        },
+        item(
+            text("等待下一组验证码", "Wait for next code"),
+            ICON_WAIT,
+            MenuAction::Wait,
+        ),
+        item(
+            text("复制 CLI 命令", "Copy CLI command"),
+            ICON_COMMAND,
+            MenuAction::CopyCommand,
+        ),
+        item(
+            text("复制验证器链接（含密钥）", "Copy link (contains secret)"),
+            ICON_LINK,
+            MenuAction::CopyLink,
+        ),
+        item(
+            text("下载二维码（含密钥）", "Save QR code (contains secret)"),
+            ICON_DOWNLOAD,
+            MenuAction::DownloadQr,
+        ),
+        item(
+            text("删除账户", "Delete account"),
+            ICON_DELETE,
+            MenuAction::Delete,
+        ),
     ]
 }
 
@@ -344,12 +352,21 @@ fn popup_geometry(
 }
 
 /// 计算账户右键菜单位置、尺寸与滚动区高度；靠边反向展开并夹在窗口 8px 内。
-fn menu_geometry(anchor: Point<Pixels>, viewport: Size<Pixels>) -> MenuGeometry {
+fn scaled_menu_geometry(
+    anchor: Point<Pixels>,
+    viewport: Size<Pixels>,
+    scale: f32,
+    zh: bool,
+) -> MenuGeometry {
     popup_geometry(
         anchor,
         viewport,
-        MENU_WIDTH,
-        MENU_NATURAL_HEIGHT,
+        if zh {
+            212. * scale.max(0.92)
+        } else {
+            MENU_WIDTH * scale.max(0.90)
+        },
+        MENU_NATURAL_HEIGHT + MENU_ITEM_COUNT as f32 * MENU_ROW_HEIGHT * (scale - 1.).max(0.),
         MENU_PADDING_Y,
     )
 }
@@ -369,12 +386,13 @@ fn group_menu_geometry(
     anchor: Point<Pixels>,
     viewport: Size<Pixels>,
     has_headers: bool,
+    scale: f32,
 ) -> MenuGeometry {
     let (_, _, height) = group_menu_layout(has_headers);
     popup_geometry(
         anchor,
         viewport,
-        GROUP_MENU_WIDTH,
+        GROUP_MENU_WIDTH * scale,
         height,
         GROUP_MENU_PADDING_Y,
     )
@@ -386,6 +404,8 @@ fn menu_row(
     entry: MenuEntry,
     colors: MenuColors,
     dispatch: &MenuDispatch,
+    scale: f32,
+    focus: &gpui::FocusHandle,
 ) -> Stateful<Div> {
     let color = if entry.danger {
         colors.danger
@@ -404,10 +424,19 @@ fn menu_row(
     });
     let dispatch = Rc::clone(dispatch);
     let action = entry.action;
+    let (label, warning) = if let Some(label) = entry.label.strip_suffix("（含密钥）") {
+        (label, Some("含密钥"))
+    } else if let Some(label) = entry.label.strip_suffix(" (contains secret)") {
+        (label, Some("Contains secret"))
+    } else {
+        (entry.label, None)
+    };
     div()
         .id(("overlay-menu-item", index))
         .w_full()
-        .h(px(MENU_ROW_HEIGHT))
+        .track_focus(focus)
+        .focus_visible(|s| s.border_2().border_color(rgba(colors.checked)))
+        .h(px(MENU_ROW_HEIGHT * scale.max(1.)))
         .px(px(8.))
         .rounded(px(MENU_ROW_RADIUS))
         .flex()
@@ -436,11 +465,25 @@ fn menu_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .line_height(px(18.))
-                .text_size(px(MENU_TEXT_SIZE))
+                .line_height(px(18. * scale))
+                .text_size(px(MENU_TEXT_SIZE * scale))
                 .text_color(rgba(color))
-                .child(entry.label),
+                .child(label),
         )
+        .when_some(warning, |row, note| {
+            row.child(
+                div()
+                    .flex_none()
+                    .rounded(px(6.))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .text_size(px(10.5 * scale))
+                    .line_height(px(16. * scale))
+                    .text_color(rgba(colors.warning))
+                    .bg(rgba(theme::with_alpha(colors.warning, 0x10)))
+                    .child(note),
+            )
+        })
 }
 
 /// 分隔区域：固定 7px 高，内含 1px 分隔线。
@@ -461,16 +504,18 @@ pub fn menu(
     pinned: bool,
     zh: bool,
     theme: Theme,
+    scale: f32,
+    focus: &[gpui::FocusHandle; MENU_ITEM_COUNT],
     dispatch: impl Fn(MenuAction, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let geometry = menu_geometry(anchor, viewport);
+    let geometry = scaled_menu_geometry(anchor, viewport, scale, zh);
     let colors = menu_colors(theme);
     let dispatch: MenuDispatch = Rc::new(dispatch);
 
     let mut children: Vec<AnyElement> = Vec::with_capacity(MENU_ITEM_COUNT + MENU_SEPARATOR_COUNT);
     for (index, entry) in menu_entries(pinned, zh).into_iter().enumerate() {
-        children.push(menu_row(index, entry, colors, &dispatch).into_any());
-        if index == 1 || index == 5 {
+        children.push(menu_row(index, entry, colors, &dispatch, scale, &focus[index]).into_any());
+        if index == 3 || index == 6 {
             children.push(menu_separator(colors.separator).into_any());
         }
     }
@@ -534,13 +579,14 @@ fn dialog_button(
     danger: bool,
     danger_color: u32,
     border: u32,
+    scale: f32,
 ) -> Stateful<Div> {
     let colors = dialog_button_colors(theme, busy, danger, danger_color, border);
     let button = div()
         .id(id)
         .occlude()
-        .h(px(CONFIRM_BUTTON_HEIGHT))
-        .px(px(14.))
+        .h(px(CONFIRM_BUTTON_HEIGHT * scale.max(1.)))
+        .px(px(10. * scale))
         .flex()
         .items_center()
         .justify_center()
@@ -549,7 +595,7 @@ fn dialog_button(
         .border_color(rgba(colors.border))
         .bg(rgba(colors.bg))
         .font_family(FONT_FAMILY)
-        .text_size(px(CONFIRM_BUTTON_TEXT_SIZE))
+        .text_size(px(CONFIRM_BUTTON_TEXT_SIZE * scale))
         .text_color(rgba(colors.text))
         .child(label);
     if busy {
@@ -570,6 +616,8 @@ pub fn confirm(
     cancel: String,
     theme: Theme,
     busy: bool,
+    scale: f32,
+    focus: &[gpui::FocusHandle; 2],
     dispatch: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let colors = menu_colors(theme);
@@ -591,20 +639,34 @@ pub fn confirm(
         false,
         danger,
         border,
+        scale,
     )
+    .track_focus(&focus[0])
+    .focus(|s| s.border_2().border_color(rgba(theme.accent)))
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         if !busy {
             cancel_dispatch(false, window, cx);
         }
     });
-    let ok_button = dialog_button("overlay-confirm-ok", ok, theme, busy, true, danger, border)
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            if !busy {
-                ok_dispatch(true, window, cx);
-            }
-        });
+    let ok_button = dialog_button(
+        "overlay-confirm-ok",
+        ok,
+        theme,
+        busy,
+        true,
+        danger,
+        border,
+        scale,
+    )
+    .track_focus(&focus[1])
+    .focus(|s| s.border_2().border_color(rgba(theme.accent)))
+    .on_click(move |_, window, cx| {
+        cx.stop_propagation();
+        if !busy {
+            ok_dispatch(true, window, cx);
+        }
+    });
 
     div()
         .id("overlay-confirm")
@@ -626,7 +688,7 @@ pub fn confirm(
                 .id("overlay-confirm-card")
                 .occlude()
                 .w(relative(0.92))
-                .max_w(px(300.))
+                .max_w(px(314. * scale))
                 .max_h(relative(1.))
                 .p(px(16.))
                 .flex()
@@ -646,8 +708,8 @@ pub fn confirm(
                         .flex_none()
                         .w_full()
                         .whitespace_normal()
-                        .text_size(px(CONFIRM_TITLE_SIZE))
-                        .line_height(px(20.))
+                        .text_size(px(CONFIRM_TITLE_SIZE * scale))
+                        .line_height(px(20. * scale))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgba(theme.text))
                         .child(title),
@@ -655,14 +717,14 @@ pub fn confirm(
                 .child(
                     div()
                         .id("overlay-confirm-body")
-                        .flex_1()
+                        .flex_shrink(1.)
                         .min_h_0()
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
                         .overflow_y_scroll()
-                        .text_size(px(CONFIRM_BODY_SIZE))
-                        .line_height(px(18.))
+                        .text_size(px(CONFIRM_BODY_SIZE * scale))
+                        .line_height(px(18. * scale))
                         .text_color(rgba(muted))
                         .child(body),
                 )
@@ -741,6 +803,8 @@ fn group_menu_row(
     entry: GroupMenuEntry,
     colors: MenuColors,
     dispatch: &GroupMenuDispatch,
+    scale: f32,
+    focus: &gpui::FocusHandle,
 ) -> Stateful<Div> {
     let hover_bg = rgba(colors.hover);
     let dispatch = Rc::clone(dispatch);
@@ -753,6 +817,8 @@ fn group_menu_row(
     div()
         .id(("overlay-group-menu-item", index))
         .w_full()
+        .track_focus(focus)
+        .focus_visible(|s| s.border_2().border_color(rgba(colors.checked)))
         .h(px(GROUP_MENU_ROW_HEIGHT))
         .px(px(8.))
         .rounded(px(GROUP_MENU_ROW_RADIUS))
@@ -771,8 +837,8 @@ fn group_menu_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .line_height(px(18.))
-                .text_size(px(MENU_TEXT_SIZE))
+                .line_height(px(18. * scale))
+                .text_size(px(MENU_TEXT_SIZE * scale))
                 .text_color(rgba(colors.text))
                 .child(entry.label),
         )
@@ -797,16 +863,19 @@ pub fn group_menu(
     has_headers: bool,
     zh: bool,
     theme: Theme,
+    scale: f32,
+    focus: &[gpui::FocusHandle; MENU_ITEM_COUNT],
     dispatch: impl Fn(GroupMenuAction, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let geometry = group_menu_geometry(anchor, viewport, has_headers);
+    let geometry = group_menu_geometry(anchor, viewport, has_headers, scale);
     let colors = menu_colors(theme);
     let dispatch: GroupMenuDispatch = Rc::new(dispatch);
     let entries = group_menu_entries(grouped, has_headers, zh);
 
     let mut children: Vec<AnyElement> = Vec::with_capacity(entries.len() + 1);
     for (index, entry) in entries.into_iter().enumerate() {
-        children.push(group_menu_row(index, entry, colors, &dispatch).into_any());
+        children
+            .push(group_menu_row(index, entry, colors, &dispatch, scale, &focus[index]).into_any());
         if has_headers && index == 1 {
             children.push(menu_separator(colors.separator).into_any());
         }
@@ -865,6 +934,8 @@ pub fn group_menu(
 /// 本地化工具提示文字视图。
 struct TooltipView {
     text: String,
+    base_size: f32,
+    dwell: theme::tooltip::Dwell,
     bg: u32,
     fg: u32,
     border: u32,
@@ -882,19 +953,23 @@ fn tooltip_colors(dark: bool, high_contrast: bool, theme: Theme) -> (u32, u32, u
 }
 
 impl Render for TooltipView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgba(self.border))
-            .bg(rgba(self.bg))
-            .font_family(FONT_FAMILY)
-            .text_size(px(11.))
-            .line_height(px(16.))
-            .text_color(rgba(self.fg))
-            .child(self.text.clone())
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.dwell.display(
+            div()
+                .max_w(window.viewport_size().width - px(24.))
+                .whitespace_normal()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(self.border))
+                .bg(rgba(self.bg))
+                .font_family(FONT_FAMILY)
+                .text_size(px(self.base_size * 11. / 13.))
+                .line_height(px(self.base_size * 16. / 13.))
+                .text_color(rgba(self.fg))
+                .child(self.text.clone()),
+        )
     }
 }
 
@@ -904,11 +979,14 @@ pub(super) fn tooltip_view(
     theme: Theme,
     dark: bool,
     high_contrast: bool,
+    base_size: f32,
     cx: &mut App,
 ) -> AnyView {
     let (bg, fg, border) = tooltip_colors(dark, high_contrast, theme);
     cx.new(|_| TooltipView {
         text,
+        base_size,
+        dwell: theme::tooltip::Dwell::default(),
         bg,
         fg,
         border,
@@ -947,66 +1025,69 @@ mod tests {
     #[test]
     fn menu_entries_fixed_order_and_text() {
         let zh = menu_entries(false, true);
-        let actions: Vec<MenuAction> = zh.iter().map(|entry| entry.action).collect();
+        use MenuAction::*;
         assert_eq!(
-            actions,
-            vec![
-                MenuAction::Edit,
-                MenuAction::TogglePin,
-                MenuAction::CopyCode,
-                MenuAction::CopyLink,
-                MenuAction::CopyCommand,
-                MenuAction::DownloadQr,
-                MenuAction::Delete,
+            zh.map(|e| e.action),
+            [
+                CopyCode,
+                Edit,
+                TogglePin,
+                Wait,
+                CopyCommand,
+                CopyLink,
+                DownloadQr,
+                Delete
             ]
         );
         assert_eq!(
-            zh.iter().map(|entry| entry.label).collect::<Vec<_>>(),
-            vec![
-                "编辑",
-                "置顶",
-                "复制验证码",
-                "复制 otpauth 链接",
-                "复制 CLI 命令",
-                "下载二维码",
-                "删除",
-            ]
-        );
-        assert_eq!(
-            zh.iter().map(|entry| entry.glyph).collect::<Vec<_>>(),
-            vec![
+            zh.map(|e| e.glyph),
+            [
+                ICON_COPY,
                 ICON_EDIT,
                 ICON_PIN,
-                ICON_COPY,
-                ICON_LINK,
+                ICON_WAIT,
                 ICON_COMMAND,
+                ICON_LINK,
                 ICON_DOWNLOAD,
-                ICON_DELETE,
+                ICON_DELETE
+            ]
+        );
+        assert_eq!(
+            zh.map(|e| e.label),
+            [
+                "复制验证码",
+                "编辑账户",
+                "账户置顶",
+                "等待下一组验证码",
+                "复制 CLI 命令",
+                "复制验证器链接（含密钥）",
+                "下载二维码（含密钥）",
+                "删除账户"
             ]
         );
         assert_eq!(zh.iter().filter(|entry| entry.danger).count(), 1);
-        assert!(zh[6].danger);
-
-        let pinned = menu_entries(true, true);
-        assert_eq!(pinned[1].label, "取消置顶");
-        assert_eq!(pinned[1].glyph, ICON_UNPIN);
-
-        let en = menu_entries(false, false);
+        assert!(zh[7].danger);
+        assert_eq!(menu_entries(true, true)[2].label, "取消账户置顶");
+        assert_eq!(menu_entries(true, true)[2].glyph, ICON_UNPIN);
+        assert_eq!(menu_entries(true, false)[2].label, "Unpin account");
+        assert_eq!(menu_entries(true, false)[2].glyph, ICON_UNPIN);
         assert_eq!(
-            en.iter().map(|entry| entry.label).collect::<Vec<_>>(),
-            vec![
-                "Edit",
-                "Pin",
-                "Copy Code",
-                "Copy otpauth URL",
-                "Copy CLI Command",
-                "Download QR Code",
-                "Delete",
+            menu_entries(false, false).map(|e| e.label),
+            [
+                "Copy code",
+                "Edit account",
+                "Pin account",
+                "Wait for next code",
+                "Copy CLI command",
+                "Copy link (contains secret)",
+                "Save QR code (contains secret)",
+                "Delete account"
             ]
         );
-        let en_pinned = menu_entries(true, false);
-        assert_eq!(en_pinned[1].label, "Unpin");
-        assert_eq!(en_pinned[1].glyph, ICON_UNPIN);
+    }
+
+    fn menu_geometry(anchor: Point<Pixels>, viewport: Size<Pixels>) -> MenuGeometry {
+        scaled_menu_geometry(anchor, viewport, 1., false)
     }
 
     #[test]
@@ -1061,8 +1142,18 @@ mod tests {
             )
         );
 
-        let interior = menu_geometry(at(100., 100.), screen);
-        assert_eq!((interior.left, interior.top), (100., 100.));
+        let interior = menu_geometry(at(48., 100.), screen);
+        assert_eq!((interior.left, interior.top), (48., 100.));
+        // 标签携带密钥提示后，原 100px 锚点已无足够的右侧空间。
+        let reversed = menu_geometry(at(100., 100.), screen);
+        assert_eq!((reversed.left, reversed.top), (MENU_MARGIN, 100.));
+        for font in [11., 13., 17.] {
+            let scale = font / 13.;
+            let (w, h) = (340. * scale, 400. * scale);
+            let geometry = scaled_menu_geometry(at(w, h), viewport(w, h), scale, false);
+            assert_inside(geometry, w, h);
+            assert!(geometry.scroll_height >= MENU_CONTENT_HEIGHT);
+        }
         for geometry in [top_left, top_right, bottom_left, bottom_right, interior] {
             assert_inside(geometry, 340., 560.);
         }
@@ -1099,8 +1190,8 @@ mod tests {
 
     #[test]
     fn menu_geometry_scroll_height() {
-        assert_eq!(MENU_NATURAL_HEIGHT, 238.);
-        assert_eq!(MENU_CONTENT_HEIGHT, 224.);
+        assert_eq!(MENU_NATURAL_HEIGHT, 284.);
+        assert_eq!(MENU_CONTENT_HEIGHT, 270.);
 
         let normal = menu_geometry(at(100., 100.), viewport(340., 560.));
         assert_eq!(normal.height, MENU_NATURAL_HEIGHT);
@@ -1241,7 +1332,7 @@ mod tests {
         assert!(!is_dark(light));
         assert!(is_dark(dark));
         assert_eq!(danger_color(light), 0xb42318ff);
-        assert_eq!(danger_color(dark), 0xff908cff);
+        assert_eq!(danger_color(dark), 0xff918dff);
     }
     #[test]
     fn group_menu_action_derives_and_entries() {
@@ -1301,7 +1392,7 @@ mod tests {
         assert_eq!((rows, separators, height), (2, 0, 74.));
 
         let screen = viewport(340., 560.);
-        let from_corner = group_menu_geometry(at(320., 530.), screen, true);
+        let from_corner = group_menu_geometry(at(320., 530.), screen, true, 1.);
         assert_eq!(from_corner.left, 320. - GROUP_MENU_WIDTH);
         assert_eq!(from_corner.top, 530. - 141.);
         assert_eq!(from_corner.width, GROUP_MENU_WIDTH);
@@ -1310,7 +1401,7 @@ mod tests {
         assert_eq!(from_corner.scroll_height, 127.);
         assert_inside(from_corner, 340., 560.);
 
-        let clipped = group_menu_geometry(at(10., 10.), viewport(120., 100.), true);
+        let clipped = group_menu_geometry(at(10., 10.), viewport(120., 100.), true, 1.);
         assert_eq!(clipped.width, 104.);
         assert_eq!(clipped.height, 84.);
         assert_eq!(clipped.left, 8.);
@@ -1318,7 +1409,8 @@ mod tests {
         assert_inside(clipped, 120., 100.);
 
         for (width, height) in [(0., 0.), (10., 10.), (168., 20.)] {
-            let geometry = group_menu_geometry(at(width, height), viewport(width, height), true);
+            let geometry =
+                group_menu_geometry(at(width, height), viewport(width, height), true, 1.);
             assert_inside(geometry, width, height);
             assert!(geometry.width <= GROUP_MENU_WIDTH);
             assert!(geometry.height <= 141.);

@@ -21,6 +21,7 @@ pub(super) struct Pages {
     pub pending: Option<Route>,
     pub dialog: bool,
     pub submitting: bool,
+    submission: Option<(Entity<AddView>, u64)>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -41,6 +42,16 @@ impl Panel {
         if self.saving || self.editor.is_some() || self.pages.busy(cx) {
             return;
         }
+        if self.pages.on_list() && dest != Route::List {
+            self.remember_position();
+            // 只有固定控件在切页后仍复用原焦点句柄，临时列表项返回搜索框。
+            self.nav.return_focus = self
+                .footer_focus
+                .iter()
+                .find(|f| f.is_focused(window))
+                .cloned();
+        }
+        self.stop_row_feedback();
         self.context_menu = None;
         self.delete_confirm = None;
         self.tick_task = None;
@@ -57,31 +68,70 @@ impl Panel {
                 self.refresh_for_display(cx);
                 if self.visible {
                     self.tick_task = Some(Self::spawn_tick(window, cx));
-                    self.focus_search(window, cx);
+                    let resume = self
+                        .nav
+                        .return_focus
+                        .take()
+                        .filter(|_| self.nav.added.is_empty() && self.nav.edited.is_none());
+                    if let Some(focus) = resume {
+                        window.focus(&focus, cx);
+                    } else {
+                        self.focus_search(window, cx);
+                    }
                 }
             }
             Route::Add => {
-                let page =
-                    cx.new(|cx| AddView::new(vault, self.theme, self.dark, self.zh, window, cx));
+                let page = cx.new(|cx| {
+                    AddView::new(
+                        vault,
+                        self.theme,
+                        self.dark,
+                        self.zh,
+                        self.font_size(),
+                        window,
+                        cx,
+                    )
+                });
                 let subscription =
                     cx.subscribe_in(&page, window, |this, sender, event, window, cx| {
-                        if this.pages.add.as_ref() != Some(&sender) {
+                        if this.pages.add.as_ref() != Some(sender) {
                             return;
                         }
                         match event {
                             AddEvent::Back => this.navigate(Route::List, window, cx),
                             AddEvent::Hide => this.hide_action(),
                             AddEvent::Manual => this.open_editor(None, window, cx),
-                            AddEvent::ChooseImage => {
-                                this.choose_file(DialogKind::Image, window, cx)
-                            }
-                            AddEvent::Submit(tokens) => this.submit_page(
-                                Change::Batch {
-                                    tokens: tokens.clone(),
-                                    per_token_version: true,
-                                },
+                            AddEvent::ChooseImage(generation) => this.choose_file(
+                                DialogKind::Image,
+                                Some((sender.clone(), *generation)),
+                                window,
                                 cx,
                             ),
+                            AddEvent::Submit(generation, tokens) => {
+                                if this.pages.submitting || this.saving {
+                                    if !this.pages.submission.as_ref().is_some_and(
+                                        |(page, active)| page == sender && active == generation,
+                                    ) {
+                                        sender.update(cx, |page, cx| {
+                                            page.batch_result(
+                                                *generation,
+                                                Err("busy".into()),
+                                                this.accounts.snapshot(),
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                    return;
+                                }
+                                this.pages.submission = Some((sender.clone(), *generation));
+                                this.submit_page(
+                                    Change::Batch {
+                                        tokens: tokens.clone(),
+                                        per_token_version: true,
+                                    },
+                                    cx,
+                                )
+                            }
                         }
                     });
                 let observation = cx.observe(&page, |this, _page, cx| {
@@ -100,6 +150,7 @@ impl Panel {
                         settings,
                         config,
                         self.autostart,
+                        self.compact,
                         self.theme,
                         self.dark,
                         self.zh,
@@ -122,7 +173,7 @@ impl Panel {
                     &data,
                     window,
                     |this, _, event, window, cx| match event {
-                        DataEvent::Choose(kind) => this.choose_file(*kind, window, cx),
+                        DataEvent::Choose(kind) => this.choose_file(*kind, None, window, cx),
                         DataEvent::Import(tokens) => this.submit_page(
                             Change::Batch {
                                 tokens: tokens.clone(),
@@ -184,7 +235,13 @@ impl Panel {
         }
     }
 
-    fn choose_file(&mut self, kind: DialogKind, window: &Window, cx: &mut Context<Self>) {
+    fn choose_file(
+        &mut self,
+        kind: DialogKind,
+        origin: Option<(Entity<AddView>, u64)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pages.dialog {
             return;
         }
@@ -192,6 +249,7 @@ impl Panel {
         self.blur_task = None;
         cx.notify();
         let owner = files::owner(window);
+        let settings_origin = self.pages.settings.clone();
         let zh = self.zh;
         let task = cx
             .background_executor()
@@ -199,10 +257,15 @@ impl Panel {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |panel, cx| {
+                if origin.as_ref().map(|(page, _)| page) != panel.pages.add.as_ref()
+                    || panel.pages.settings != settings_origin
+                {
+                    return;
+                }
                 panel.pages.dialog = false;
                 panel.shown_at = Some(Instant::now());
-                if let Some(add) = panel.pages.add.as_ref() {
-                    add.update(cx, |page, cx| page.image_selected(result, cx));
+                if let Some((add, generation)) = origin {
+                    add.update(cx, |page, cx| page.image_selected(generation, result, cx));
                 } else if let Some(settings) = panel.pages.settings.as_ref() {
                     let data = settings.read(cx).data.clone();
                     data.update(cx, |page, cx| page.file_selected(kind, result, cx));
@@ -229,9 +292,14 @@ impl Panel {
             return;
         }
         let vault = self.accounts.snapshot();
-        if let Some(add) = &self.pages.add {
+        if let Some((add, generation)) = self.pages.submission.take() {
+            if self.pages.add.as_ref() != Some(&add) {
+                return;
+            }
             let stats = result.and_then(|v| v.ok_or_else(|| "missing batch".to_owned()));
-            add.update(cx, |page, cx| page.batch_result(stats, vault, cx));
+            add.update(cx, |page, cx| {
+                page.batch_result(generation, stats, vault, cx)
+            });
         } else if let Some(settings) = &self.pages.settings {
             let data = settings.read(cx).data.clone();
             data.update(cx, |page, cx| page.committed(result, vault, cx));

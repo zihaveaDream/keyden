@@ -31,11 +31,23 @@ pub struct Material {
 ///
 /// 高对比度检测失败返回错误；其余检测失败按保守实底或关闭动画降级。
 pub fn detect() -> Result<Material, String> {
+    #[cfg(feature = "migration-fixture")]
+    if std::env::var("KEYDEN_FIXTURE_MATERIAL").as_deref() == Ok("contrast") {
+        return Ok(Material {
+            glass: false,
+            animate: false,
+            high_contrast: Some(theme_from_colors(0, 0x00ffff, 0xffff00)),
+        });
+    }
     let build = read_build_number().unwrap_or(0);
     let transparency = read_transparency();
     let high_contrast = detect_high_contrast()?;
     let high_contrast_on = high_contrast.is_some();
     let mut animate = detect_animation();
+    #[cfg(feature = "migration-fixture")]
+    if std::env::var("KEYDEN_FIXTURE_MATERIAL").as_deref() == Ok("quiet") {
+        animate = false;
+    }
     if high_contrast_on {
         animate = false;
     }

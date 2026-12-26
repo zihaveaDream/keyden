@@ -101,6 +101,28 @@ pub(super) fn compose_protection(parts: ProtectionParts) -> InteractionProtectio
 }
 
 impl Panel {
+    /// 短时切换保留热页，持续隐藏后只执行一次。重开时取消，忙碌时跳过。
+    pub(super) fn schedule_idle_trim(&mut self, cx: &mut Context<Self>) {
+        let generation = self.visibility_generation;
+        self.idle_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                let busy = panel.saving
+                    || panel.pages.busy(cx)
+                    || panel.qr_downloading
+                    || panel.updating
+                    || panel.cloud.read(cx).busy();
+                if may_trim_idle(generation, panel.visibility_generation, panel.visible, busy) {
+                    if let Err(error) = system::trim_idle_pages() {
+                        eprintln!("keyden: trim inactive pages: {}", error.code());
+                    }
+                }
+            });
+        }));
+    }
+
     /// 面板当前是否处于可见内容状态。
     pub(crate) fn is_content_visible(&self) -> bool {
         self.visible
@@ -289,7 +311,7 @@ impl Panel {
             editor_open: self.editor.is_some(),
             file_dialog: self.pages.dialog,
             saving: self.saving,
-            submitting: self.pages.submitting,
+            submitting: self.pages.submitting || self.copy.waiting(),
             account_dragging: cx.has_active_drag(),
         })
     }
@@ -334,6 +356,7 @@ impl Panel {
         let menu_closed =
             self.context_menu.take().is_some() | self.group_menu_anchor.take().is_some();
         if menu_closed {
+            self.focus_search_pending = true;
             cx.notify();
         }
         self.sync_window_protection(window, cx);
@@ -381,9 +404,21 @@ impl Panel {
     }
 }
 
+fn may_trim_idle(scheduled: u64, current: u64, visible: bool, busy: bool) -> bool {
+    scheduled == current && !visible && !busy
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_trim_skips_reopened_rehidden_and_busy_panels() {
+        assert!(may_trim_idle(3, 3, false, false));
+        assert!(!may_trim_idle(3, 3, true, false));
+        assert!(!may_trim_idle(3, 5, false, false));
+        assert!(!may_trim_idle(3, 3, false, true));
+    }
 
     fn active_search_guard() -> InteractionGuard {
         InteractionGuard {

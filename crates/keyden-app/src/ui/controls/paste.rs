@@ -44,16 +44,16 @@ const TEXT_FONT: &str = TEXT_FONT_FAMILY;
 const FONT_SIZE: f32 = 12.;
 /// 行高（逻辑像素）。
 const LINE_HEIGHT: f32 = 20.;
-/// 固定视口高度（逻辑像素）。
-const VIEWPORT_HEIGHT: f32 = 144.;
+/// 100% 字号时初始约三行半，剩余空间优先留给入口、说明和固定操作栏。
+const MIN_HEIGHT: f32 = 96.;
+const OTHER_CONTROLS_HEIGHT: f32 = 422.;
 /// 内边距（逻辑像素）。
 const PADDING: f32 = 10.;
 /// 圆角（逻辑像素）。
 const CORNER_RADIUS: f32 = 10.;
 /// 边框宽度（逻辑像素）。
 const BORDER_WIDTH: f32 = 1.;
-/// 内部文本视口高度：144 - 上下内边距 - 上下边框。
-const VIEWPORT_INNER_HEIGHT: f32 = VIEWPORT_HEIGHT - 2. * PADDING - 2. * BORDER_WIDTH;
+const INSET: f32 = 2. * (PADDING + BORDER_WIDTH);
 /// 光标宽度（逻辑像素）。
 const CURSOR_WIDTH: f32 = 1.;
 /// 占位文字透明度。
@@ -61,9 +61,9 @@ const PLACEHOLDER_ALPHA: u32 = 0x99;
 /// 选区透明度。
 const SELECTION_ALPHA: u32 = 0x44;
 /// 中文空态文案。
-const PLACEHOLDER_ZH: &str = "粘贴密钥或 otpauth 链接，每行一条";
+const PLACEHOLDER_ZH: &str = "每行一条，可批量添加";
 /// 英文空态文案。
-const PLACEHOLDER_EN: &str = "Paste one key or otpauth link per line";
+const PLACEHOLDER_EN: &str = "One key or link per line";
 /// 中文超限提示（固定文案，不包含输入内容）。
 const LIMIT_HINT_ZH: &str = "输入超过 1 MiB 上限，本次修改未生效";
 /// 英文超限提示（固定文案，不包含输入内容）。
@@ -123,8 +123,11 @@ enum EditStatus {
 pub struct PasteBox {
     focus_handle: FocusHandle,
     content: String,
+    revision: u64,
     zh: bool,
     theme: crate::ui::theme::Theme,
+    dark: bool,
+    scale: f32,
     /// 规范化后的逻辑行数，空文本为 1 行。
     line_count: usize,
     /// UTF-8 字节范围，始终位于字符边界。
@@ -150,12 +153,21 @@ pub struct PasteBox {
 
 impl PasteBox {
     /// 创建空的多行粘贴区。
-    pub fn new(zh: bool, theme: crate::ui::theme::Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        zh: bool,
+        theme: crate::ui::theme::Theme,
+        dark: bool,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             content: String::new(),
+            revision: 0,
             zh,
             theme,
+            dark,
+            scale,
             line_count: 1,
             selected_range: 0..0,
             selection_reversed: false,
@@ -168,7 +180,7 @@ impl PasteBox {
             is_selecting: false,
             last_bounds: None,
             last_scroll_y: 0.,
-            last_viewport_height: VIEWPORT_INNER_HEIGHT,
+            last_viewport_height: MIN_HEIGHT * scale - INSET,
             visible_lines: Vec::new(),
         }
     }
@@ -176,6 +188,11 @@ impl PasteBox {
     /// 返回当前规范化后的多行文本。
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// 仅实际编辑变更修订号，移动光标和滚动不影响在途解析。
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// 是否处于输入法组合态。
@@ -218,7 +235,10 @@ impl PasteBox {
             && !self.reveal_cursor
             && !self.limit_exceeded
             && !self.is_selecting;
-        self.content.clear();
+        if !self.content.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+            self.content.clear();
+        }
         self.line_count = 1;
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -366,6 +386,9 @@ impl PasteBox {
     }
 
     fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composing() {
+            return;
+        }
         let target = replacement_range(self.marked_range.as_ref(), &self.selected_range);
         self.replace_bytes(target, "\n", window, cx);
     }
@@ -386,6 +409,7 @@ impl PasteBox {
         match compute_edit(&self.content, range, raw) {
             Ok(result) => {
                 self.content = result.content;
+                self.revision = self.revision.wrapping_add(1);
                 self.line_count = count_lines(&self.content);
                 self.limit_exceeded = false;
                 self.reveal_cursor = true;
@@ -456,12 +480,14 @@ impl PasteBox {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let delta = event.delta.pixel_delta(px(LINE_HEIGHT));
-        let max_scroll = (self.line_count as f32 * LINE_HEIGHT - self.last_viewport_height).max(0.);
+        let line_height = LINE_HEIGHT * self.scale;
+        let delta = event.delta.pixel_delta(px(line_height));
+        let max_scroll = (self.line_count as f32 * line_height - self.last_viewport_height).max(0.);
         let next = (self.scroll_y - delta.y.as_f32()).clamp(0., max_scroll);
         if (next - self.scroll_y).abs() > f32::EPSILON {
             self.scroll_y = next;
             self.reveal_cursor = false;
+            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -481,7 +507,7 @@ impl PasteBox {
             return self.content.len();
         }
         let local_y = (position.y - bounds.top()).as_f32() + self.last_scroll_y;
-        let line_index = ((local_y / LINE_HEIGHT).floor().max(0.) as usize)
+        let line_index = ((local_y / (LINE_HEIGHT * self.scale)).floor().max(0.) as usize)
             .min(self.line_count.saturating_sub(1));
         if let Some(line) = self.find_visible_line(line_index) {
             let local_x = position.x - bounds.left() + line.scroll_x;
@@ -527,7 +553,7 @@ impl PasteBox {
             return Some(0);
         }
         let local_y = local.y.as_f32() + self.last_scroll_y;
-        let line_index = ((local_y / LINE_HEIGHT).floor().max(0.) as usize)
+        let line_index = ((local_y / (LINE_HEIGHT * self.scale)).floor().max(0.) as usize)
             .min(self.line_count.saturating_sub(1));
         let line = self.find_visible_line(line_index)?;
         let local_x = local.x + line.scroll_x;
@@ -547,13 +573,14 @@ impl PasteBox {
         range: Range<usize>,
         element_bounds: Bounds<Pixels>,
     ) -> Vec<Bounds<Pixels>> {
+        let line_height = LINE_HEIGHT * self.scale;
         if self.content.is_empty() {
             if range.start == 0 && range.end == 0 {
                 return vec![Bounds::from_corners(
                     point(element_bounds.left(), element_bounds.top()),
                     point(
                         element_bounds.left(),
-                        element_bounds.top() + px(LINE_HEIGHT),
+                        element_bounds.top() + px(line_height),
                     ),
                 )];
             }
@@ -577,8 +604,8 @@ impl PasteBox {
                 None => (px(0.), px(0.)),
             };
             let top = element_bounds.top()
-                + px(line.line_index as f32 * LINE_HEIGHT - self.last_scroll_y);
-            let bottom = top + px(LINE_HEIGHT);
+                + px(line.line_index as f32 * line_height - self.last_scroll_y);
+            let bottom = top + px(line_height);
             rects.push(Bounds::from_corners(
                 point(element_bounds.left() + x_start - line.scroll_x, top),
                 point(element_bounds.left() + x_end - line.scroll_x, bottom),
@@ -832,33 +859,39 @@ impl Element for PasteElement {
         let input = self.input.read(cx);
         let viewport_height = bounds.size.height.as_f32().max(1.);
         let line_count = input.line_count.max(1);
-        let max_scroll_y = (line_count as f32 * LINE_HEIGHT - viewport_height).max(0.);
+        let line_height = LINE_HEIGHT * input.scale;
+        let max_scroll_y = (line_count as f32 * line_height - viewport_height).max(0.);
         let mut scroll_y = input.scroll_y.clamp(0., max_scroll_y);
         let cursor_offset = input.cursor_offset();
         let cursor_line =
             line_index_at(&input.content, cursor_offset).min(line_count.saturating_sub(1));
 
         if input.reveal_cursor {
-            let cursor_top = cursor_line as f32 * LINE_HEIGHT;
-            let cursor_bottom = cursor_top + LINE_HEIGHT;
+            let cursor_top = cursor_line as f32 * line_height;
+            let cursor_bottom = cursor_top + line_height;
             if cursor_top < scroll_y {
                 scroll_y = cursor_top;
             } else if cursor_bottom > scroll_y + viewport_height {
                 let needed = cursor_bottom - viewport_height;
-                scroll_y = (needed / LINE_HEIGHT).ceil() * LINE_HEIGHT;
+                scroll_y = (needed / line_height).ceil() * line_height;
             }
             scroll_y = scroll_y.clamp(0., max_scroll_y);
         }
 
         let first_line =
-            ((scroll_y / LINE_HEIGHT).floor().max(0.) as usize).min(line_count.saturating_sub(1));
-        let last_line = (((scroll_y + viewport_height) / LINE_HEIGHT).ceil() as usize)
+            ((scroll_y / line_height).floor().max(0.) as usize).min(line_count.saturating_sub(1));
+        let last_line = (((scroll_y + viewport_height) / line_height).ceil() as usize)
             .max(first_line + 1)
             .min(line_count);
 
         let theme = input.theme;
         let text_color: gpui::Hsla = rgba(theme.text).into();
-        let placeholder_color: gpui::Hsla = rgba(with_alpha(theme.text, PLACEHOLDER_ALPHA)).into();
+        let placeholder_color: gpui::Hsla = rgba(if theme.high_contrast() {
+            theme.text
+        } else {
+            with_alpha(theme.text, PLACEHOLDER_ALPHA)
+        })
+        .into();
         let style = window.text_style();
         let mut font = style.font();
         font.family = TEXT_FONT.into();
@@ -931,11 +964,12 @@ impl Element for PasteElement {
                     .collect(),
                     None => vec![run],
                 };
-                Some(
-                    window
-                        .text_system()
-                        .shape_line(display_text, px(FONT_SIZE), &runs, None),
-                )
+                Some(window.text_system().shape_line(
+                    display_text,
+                    px(FONT_SIZE * input.scale),
+                    &runs,
+                    None,
+                ))
             };
 
             let mut line_scroll_x = px(0.);
@@ -984,11 +1018,11 @@ impl Element for PasteElement {
                             let end_x = shape.x_for_index(end) - line_scroll_x;
                             if end_x > start_x {
                                 let top =
-                                    bounds.top() + px(line_index as f32 * LINE_HEIGHT - scroll_y);
+                                    bounds.top() + px(line_index as f32 * line_height - scroll_y);
                                 selection_quads.push(fill(
                                     Bounds::from_corners(
                                         point(bounds.left() + start_x, top),
-                                        point(bounds.left() + end_x, top + px(LINE_HEIGHT)),
+                                        point(bounds.left() + end_x, top + px(line_height)),
                                     ),
                                     rgba(with_alpha(theme.accent, SELECTION_ALPHA)),
                                 ));
@@ -1012,11 +1046,11 @@ impl Element for PasteElement {
                     Some(_) => px(0.),
                     None => px(0.),
                 };
-                let top = bounds.top() + px(line_index as f32 * LINE_HEIGHT - scroll_y);
+                let top = bounds.top() + px(line_index as f32 * line_height - scroll_y);
                 cursor_quad = Some(fill(
                     Bounds::new(
                         point(bounds.left() + caret_x - line_scroll_x, top),
-                        size(px(CURSOR_WIDTH), px(LINE_HEIGHT)),
+                        size(px(CURSOR_WIDTH), px(line_height)),
                     ),
                     rgba(theme.accent),
                 ));
@@ -1056,6 +1090,7 @@ impl Element for PasteElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
+        let line_height = LINE_HEIGHT * self.input.read(cx).scale;
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -1070,10 +1105,10 @@ impl Element for PasteElement {
                 let Some(shape) = line.shape.as_ref() else {
                     continue;
                 };
-                let top = bounds.top() + px(line.line_index as f32 * LINE_HEIGHT - scroll_y);
+                let top = bounds.top() + px(line.line_index as f32 * line_height - scroll_y);
                 let origin = point(bounds.left() - line.scroll_x, top);
                 if shape
-                    .paint(origin, px(LINE_HEIGHT), TextAlign::Left, None, window, cx)
+                    .paint(origin, px(line_height), TextAlign::Left, None, window, cx)
                     .is_err()
                 {
                     eprintln!("keyden: 多行输入绘制失败");
@@ -1107,6 +1142,21 @@ fn editing_active(focused: bool, has_content: bool, selecting: bool) -> bool {
     focused && (has_content || selecting)
 }
 
+pub(crate) fn short_viewport(viewport: f32, scale: f32) -> bool {
+    viewport < (OTHER_CONTROLS_HEIGHT + MIN_HEIGHT) * scale
+}
+
+fn paste_height(lines: usize, scale: f32, viewport: f32) -> f32 {
+    let min = MIN_HEIGHT * scale;
+    let reserve = if short_viewport(viewport, scale) {
+        320.
+    } else {
+        OTHER_CONTROLS_HEIGHT
+    };
+    let max = (viewport - reserve * scale).max(min);
+    (lines as f32 * LINE_HEIGHT * scale + INSET).clamp(min, max)
+}
+
 impl Render for PasteBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
@@ -1115,13 +1165,23 @@ impl Render for PasteBox {
             self.is_selecting = false;
         }
         let theme = self.theme;
-        let border_color = if focused { theme.accent } else { theme.input };
+        let border_color = if focused {
+            theme.accent
+        } else if theme.high_contrast() {
+            theme.text
+        } else {
+            crate::ui::theme::button_border_color(self.dark)
+        };
         let mut view = div()
             .relative()
             .flex()
             .flex_col()
             .w_full()
-            .h(px(VIEWPORT_HEIGHT))
+            .h(px(paste_height(
+                self.line_count,
+                self.scale,
+                window.viewport_size().height.as_f32(),
+            )))
             .p(px(PADDING))
             .rounded(px(CORNER_RADIUS))
             .overflow_hidden()
@@ -1129,11 +1189,12 @@ impl Render for PasteBox {
             .border_1()
             .border_color(rgba(border_color))
             .font_family(TEXT_FONT)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(FONT_SIZE * self.scale))
+            .line_height(px(LINE_HEIGHT * self.scale))
             .text_color(rgba(theme.text))
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .tab_index(0)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -1169,8 +1230,8 @@ impl Render for PasteBox {
                     .py(px(2.))
                     .rounded(px(4.))
                     .bg(rgba(theme.input))
-                    .text_size(px(11.))
-                    .line_height(px(14.))
+                    .text_size(px(11. * self.scale))
+                    .line_height(px(14. * self.scale))
                     .text_color(rgba(theme.accent))
                     .child(hint),
             );
@@ -1315,8 +1376,18 @@ mod tests {
     use super::super::selection::{bytes_to_utf16, utf16_to_bytes};
     use super::{
         compute_edit, count_lines, editing_active, line_bounds_at, normalize_newlines,
-        normalize_newlines_bounded, replacement_range, EditError, MAX_TEXT_BYTES,
+        normalize_newlines_bounded, paste_height, replacement_range, EditError, MAX_TEXT_BYTES,
     };
+
+    #[test]
+    fn grows_with_line_count_then_scrolls_inside_the_available_height() {
+        assert_eq!(paste_height(1, 1., 560.), 96.);
+        assert_eq!(paste_height(5, 1., 560.), 122.);
+        assert_eq!(paste_height(4096, 1., 560.), 138.);
+        for scale in [11. / 13., 1., 17. / 13.] {
+            assert_eq!(paste_height(4096, scale, 400. * scale), 96. * scale);
+        }
+    }
 
     #[test]
     fn normalizes_crlf_and_cr_to_lf_only() {

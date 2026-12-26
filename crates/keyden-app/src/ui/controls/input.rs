@@ -93,6 +93,7 @@ struct Snapshot {
 /// 单行文本输入控件。
 pub struct Input {
     focus_handle: FocusHandle,
+    font_size: f32,
     content: String,
     /// 敏感模式：布局与文本 API 仅暴露掩码，禁止复制、剪切与撤销存储。
     sensitive: bool,
@@ -116,7 +117,8 @@ impl Input {
     /// 创建空输入框。
     pub fn new(placeholder: &str, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
+            font_size: FONT_SIZE,
             content: String::new(),
             sensitive: false,
             placeholder: normalize_single_line(placeholder).into(),
@@ -150,7 +152,23 @@ impl Input {
         input
     }
 
-    /// 设置配色，仅在创建时调用；高对比模式传入（系统正文色，系统强调色）。
+    pub fn set_font_size(&mut self, size: u32) {
+        if self.font_size != size as f32 {
+            self.font_size = size as f32;
+            self.last_layout = None;
+            self.last_bounds = None;
+        }
+    }
+
+    fn line_height(&self) -> Pixels {
+        px((LINE_HEIGHT * self.font_size / FONT_SIZE).round())
+    }
+
+    pub fn select_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(&SelectAll, window, cx);
+    }
+
+    /// 设置配色，高对比模式传入（系统正文色，系统强调色）。
     pub fn set_colors(&mut self, dark: bool, high_contrast: Option<(u32, u32)>) {
         let (placeholder_color, cursor_color, selection_color) =
             resolve_colors(dark, high_contrast);
@@ -744,7 +762,7 @@ impl Element for TextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = px(LINE_HEIGHT).into();
+        style.size.height = self.input.read(cx).line_height().into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -821,7 +839,7 @@ impl Element for TextElement {
         };
         let line = window
             .text_system()
-            .shape_line(display_text, px(FONT_SIZE), &runs, None);
+            .shape_line(display_text, px(input.font_size), &runs, None);
 
         let available_width = bounds.size.width;
         let content_width = if has_content { line.width() } else { px(0.) };
@@ -856,7 +874,7 @@ impl Element for TextElement {
                         Some(fill(
                             Bounds::new(
                                 point(bounds.left() + caret_x, bounds.top()),
-                                size(px(CURSOR_WIDTH), px(LINE_HEIGHT)),
+                                size(px(CURSOR_WIDTH), bounds.size.height),
                             ),
                             rgba(input.cursor_color),
                         )),
@@ -919,7 +937,14 @@ impl Element for TextElement {
             if let Some(line) = prepaint.line.as_ref() {
                 let origin = point(bounds.left() - prepaint.scroll_x, bounds.top());
                 if line
-                    .paint(origin, px(LINE_HEIGHT), TextAlign::Left, None, window, cx)
+                    .paint(
+                        origin,
+                        bounds.size.height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
                     .is_err()
                 {
                     eprintln!("keyden: 搜索框文字绘制失败");
@@ -953,13 +978,14 @@ impl Render for Input {
         div()
             .flex()
             .w_full()
-            .h(px(LINE_HEIGHT))
+            .h(self.line_height())
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .tab_index(0)
             .cursor(CursorStyle::IBeam)
             .font_family(TEXT_FONT)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(self.font_size))
+            .line_height(self.line_height())
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))

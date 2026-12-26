@@ -31,6 +31,14 @@ const ERR_OFFLINE: &str = "offline";
 #[cfg(not(any(test, feature = "migration-fixture")))]
 const ERR_OPEN_FAILED: &str = "open_failed";
 
+/// 长时间收回托盘时将暂时用不到的工作集页交还 Windows。
+/// 使用一次性修整请求，不设置常驻上限，不更改系统或其他进程。
+pub(crate) fn trim_idle_pages() -> windows::core::Result<()> {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: 伪句柄只指向本进程，两个 -1 请求系统回收可换出的页。
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) }
+}
+
 /// 按语言设置判断界面是否使用中文；显式设置优先，跟随系统时读取实际语言标签。
 pub fn chinese(language: Language) -> bool {
     match language {

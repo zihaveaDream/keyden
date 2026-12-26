@@ -1,9 +1,32 @@
 //! 验证码缓存、复制与分组格式化。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use keyden_core::models::Token;
 use keyden_core::otp;
+
+/// 与实际生成验证码共用一次时钟读取；回执不持有验证码或密钥。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodeMoment {
+    pub step: u64,
+    pub period: u64,
+    pub remaining: u64,
+}
+
+impl CodeMoment {
+    pub fn at(now: u64, period: i32) -> Option<Self> {
+        let period = u64::try_from(period).ok()?;
+        Some(Self {
+            step: now.checked_div(period)?,
+            period,
+            remaining: period - now % period,
+        })
+    }
+
+    pub fn current(self, now: u64) -> bool {
+        now / self.period == self.step
+    }
+}
 
 /// 单个验证码缓存项
 struct Entry {
@@ -48,8 +71,8 @@ impl Codes {
     }
 
     /// 只保留可见 ID 的缓存
-    pub fn retain(&mut self, ids: &HashSet<String>) {
-        self.entries.retain(|id, _| ids.contains(id));
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|id, _| keep(id));
     }
 
     /// 清空全部缓存
@@ -64,12 +87,13 @@ impl Codes {
         revision: u64,
         clock: impl FnOnce() -> u64,
         write: impl FnOnce(&str) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<CodeMoment, String> {
         let now = clock();
         let code = self
             .code(token, revision, now)
             .ok_or_else(|| "invalid code".to_owned())?;
-        write(code)
+        write(code)?;
+        Ok(CodeMoment::at(now, token.period).expect("code validates the period"))
     }
 }
 
@@ -371,7 +395,7 @@ mod tests {
         let ids: HashSet<String> = ["id-a".to_string(), "id-c".to_string()]
             .into_iter()
             .collect();
-        codes.retain(&ids);
+        codes.retain(|id| ids.contains(id));
 
         // 保留可见项：同修订同周期命中旧缓存
         let mut a_changed = a_old.clone();

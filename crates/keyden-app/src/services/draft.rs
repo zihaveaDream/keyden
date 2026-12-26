@@ -71,6 +71,11 @@ impl Draft {
         .ok_or(DraftError::InvalidSecret)
     }
 
+    /// 扫码候选沿用编辑校验，保留核心允许的历史位数和周期，不生成新 ID。
+    pub fn validate_import(token: &Token) -> Result<(), DraftError> {
+        Self::new(Some(token)).validate().map(|_| ())
+    }
+
     /// 生成待写入的 Token；更新/入库时间由核心写入接口负责。
     pub fn build(&self) -> Result<Token, DraftError> {
         let validated = self.validate()?;

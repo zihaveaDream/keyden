@@ -1,7 +1,11 @@
 //! 面板列表的纯布局推导：真实投影邻项分组、首尾圆角与底栏/分组间距、行次要文案。
 //! 全部只读取投影与快照派生的只读元数据，不访问 GPUI 窗口或时钟。
 
+use std::cell::OnceCell;
+use std::rc::Rc;
+
 use crate::services::accounts::Item;
+use crate::ui::token_row::Presentation;
 
 /// 分组标题高度（逻辑像素）。
 pub(super) const GROUP_HEADER_HEIGHT: f32 = 32.;
@@ -10,7 +14,7 @@ pub(super) const GROUP_GAP: f32 = 12.;
 /// 列表末尾的底部留白。
 pub(super) const LIST_BOTTOM_PAD: f32 = 8.;
 /// 列表水平内边距。
-pub(super) const LIST_PADDING_X: f32 = 10.;
+pub(super) const LIST_PADDING_X: f32 = 12.;
 
 /// 置顶分组在投影中的固定键。
 pub(super) const PINNED_KEY: &str = "__pinned__";
@@ -139,21 +143,32 @@ fn placements_pinned(placements: &[Option<RowPlacement>], row_index: usize) -> b
 }
 
 /// 间距对应的逻辑像素。
-pub(super) fn bottom_gap_px(gap: BottomGap) -> f32 {
+pub(super) fn bottom_gap_px(gap: BottomGap, compact: bool) -> f32 {
     match gap {
         BottomGap::None => 0.,
+        BottomGap::Group if compact => 8.,
         BottomGap::Group => GROUP_GAP,
         BottomGap::ListEnd => LIST_BOTTOM_PAD,
     }
 }
 
+pub(super) fn group_font_size(base_size: f32, compact: bool) -> f32 {
+    if compact {
+        base_size * 12. / 13.
+    } else {
+        base_size
+    }
+}
+
 /// 单条账户的只读身份元数据；随快照修订号构建一次，不在每帧扫描全库。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(super) struct RowIdentity {
     pub issuer: String,
     pub account: String,
     pub label: String,
     pub pinned: bool,
+    grouped: OnceCell<Rc<Presentation>>,
+    flat: OnceCell<Rc<Presentation>>,
 }
 
 impl RowIdentity {
@@ -164,31 +179,49 @@ impl RowIdentity {
             account: clean_field(&token.account),
             label: clean_field(&token.label),
             pinned: token.is_pinned,
+            ..Self::default()
         }
+    }
+
+    /// 同一快照、同一投影内只在首次可见时组装展示数据。不会持有验证码或密钥。
+    pub(super) fn presentation(&self, provider_title: Option<&str>) -> Rc<Presentation> {
+        let slot = if provider_title.is_some() {
+            &self.grouped
+        } else {
+            &self.flat
+        };
+        Rc::clone(slot.get_or_init(|| {
+            let title = [&self.issuer, &self.label, &self.account]
+                .into_iter()
+                .find(|value| !value.is_empty())
+                .map_or("Unknown", String::as_str);
+            let secondary = secondary_text(Some(self), title, provider_title);
+            Rc::new(Presentation::new(
+                &self.issuer,
+                title,
+                secondary,
+                &self.account,
+            ))
+        }))
     }
 }
 
 fn clean_field(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| match character {
-            '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    value.trim().replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    )
 }
 
-fn push_unique(parts: &mut Vec<String>, value: &str) {
+fn push_unique<'a>(parts: &mut Vec<&'a str>, value: &'a str) {
     let value = value.trim();
     if value.is_empty() {
         return;
     }
-    if parts.iter().any(|existing| existing == value) {
+    if parts.contains(&value) {
         return;
     }
-    parts.push(value.to_owned());
+    parts.push(value);
 }
 
 /// 计算账户行次行文案：普通服务商组内去掉重复服务商标题，优先标签与账户；
@@ -200,18 +233,20 @@ pub(super) fn secondary_text(
 ) -> String {
     let empty = RowIdentity::default();
     let identity = identity.unwrap_or(&empty);
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts = Vec::with_capacity(3);
 
     if let Some(provider) = provider_title {
         // 普通分组：服务商已在组标题显示，不再在行内重复。
         let provider = provider.trim();
-        if !identity.label.is_empty() && identity.label != provider {
+        if !identity.label.is_empty() && !identity.label.eq_ignore_ascii_case(provider) {
             push_unique(&mut parts, &identity.label);
         }
-        push_unique(&mut parts, &identity.account);
+        if identity.account != provider {
+            push_unique(&mut parts, &identity.account);
+        }
         if parts.is_empty() {
             let title = display_title.trim();
-            if !title.is_empty() && title != provider {
+            if !title.is_empty() && !title.eq_ignore_ascii_case(provider) {
                 push_unique(&mut parts, title);
             }
         }
@@ -220,7 +255,7 @@ pub(super) fn secondary_text(
         if !identity.issuer.is_empty() {
             push_unique(&mut parts, &identity.issuer);
         }
-        if !identity.label.is_empty() && identity.label != identity.issuer {
+        if !identity.label.is_empty() && !identity.label.eq_ignore_ascii_case(&identity.issuer) {
             push_unique(&mut parts, &identity.label);
         }
         push_unique(&mut parts, &identity.account);
@@ -258,6 +293,7 @@ mod tests {
             account: account.to_owned(),
             label: label.to_owned(),
             pinned: false,
+            ..RowIdentity::default()
         }
     }
 
@@ -411,16 +447,21 @@ mod tests {
         assert_eq!(item_bottom_gap(&items, &placements, 4), BottomGap::Group);
         assert_eq!(item_bottom_gap(&items, &placements, 5), BottomGap::ListEnd);
         assert_eq!(item_bottom_gap(&items, &placements, 99), BottomGap::ListEnd);
-        assert_eq!(bottom_gap_px(BottomGap::None), 0.);
-        assert_eq!(bottom_gap_px(BottomGap::Group), GROUP_GAP);
-        assert_eq!(bottom_gap_px(BottomGap::ListEnd), LIST_BOTTOM_PAD);
+        assert_eq!(bottom_gap_px(BottomGap::None, false), 0.);
+        assert_eq!(bottom_gap_px(BottomGap::Group, false), GROUP_GAP);
+        assert_eq!(bottom_gap_px(BottomGap::ListEnd, false), LIST_BOTTOM_PAD);
+        assert_eq!(bottom_gap_px(BottomGap::None, true), 0.);
+        assert_eq!(bottom_gap_px(BottomGap::Group, true), 8.);
+        assert_eq!(bottom_gap_px(BottomGap::ListEnd, true), LIST_BOTTOM_PAD);
+        assert_eq!(group_font_size(13., false), 13.);
+        assert_eq!(group_font_size(13., true), 12.);
         assert_eq!(group_count_text(0), "0");
         assert_eq!(group_count_text(12), "12");
         assert_eq!(COPY_CHECK_MS, 1000);
         assert_eq!(GROUP_HEADER_HEIGHT, 32.);
         assert_eq!(GROUP_GAP, 12.);
         assert_eq!(LIST_BOTTOM_PAD, 8.);
-        assert_eq!(LIST_PADDING_X, 10.);
+        assert_eq!(LIST_PADDING_X, 12.);
     }
 
     #[test]
@@ -504,6 +545,19 @@ mod tests {
     }
 
     #[test]
+    fn presentation_lifetime_follows_snapshot_and_grouping() {
+        let source = identity("Google", "alex@example.com", "Work");
+        let grouped = source.presentation(Some("Google"));
+        assert!(Rc::ptr_eq(&grouped, &source.presentation(Some("Google"))));
+        let flat = source.presentation(None);
+        assert!(!Rc::ptr_eq(&grouped, &flat));
+        assert!(Rc::ptr_eq(&flat, &source.presentation(None)));
+        let revised = identity("Google", "alex@example.com", "Home");
+        assert!(!Rc::ptr_eq(&flat, &revised.presentation(None)));
+        assert_eq!(clean_field("  标签\u{2028}a\tb\u{0000}c "), "标签 a b c");
+    }
+
+    #[test]
     fn secondary_text_dedupes_provider_and_keeps_label_and_account() {
         // 普通分组：服务商已在标题展示，行内只保留账户。
         let plain = identity("GitHub", "alex@work.dev", "");
@@ -539,6 +593,11 @@ mod tests {
         assert_eq!(
             secondary_text(Some(&only_issuer), "GitHub", Some("GitHub")),
             ""
+        );
+        let same_title = identity("GitHub", "GitHub", "Work");
+        assert_eq!(
+            secondary_text(Some(&same_title), "GitHub", Some("GitHub")),
+            "Work"
         );
         let unknown = identity("", "", "");
         assert_eq!(

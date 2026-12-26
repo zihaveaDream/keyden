@@ -223,7 +223,7 @@ impl Panel {
     /// 底栏图标按钮：32×32 点击区、线性图标、约 500ms 延迟本地化提示。
     fn footer_button(
         &self,
-        id: &'static str,
+        index: usize,
         tooltip_text: &'static str,
         icon: AnyElement,
         colors: FooterButtonColors,
@@ -234,7 +234,15 @@ impl Panel {
         let hover_bg = rgba(colors.hover);
         let active_bg = rgba(colors.active);
         let mut button = div()
-            .id(id)
+            .id([
+                "footer-add-button",
+                "footer-pin-button",
+                "footer-group-button",
+                "footer-settings-button",
+            ][index])
+            .track_focus(&self.footer_focus[index])
+            .tab_index(0)
+            .focus_visible(|s| s.border_2().border_color(rgba(self.theme.accent)))
             .occlude()
             .flex_none()
             .size(px(FOOTER_BUTTON_SIZE))
@@ -251,10 +259,11 @@ impl Panel {
             let dark = self.dark;
             let high_contrast = self.high_contrast;
             let hint = tooltip_text.to_owned();
+            let base_size = self.font_size() as f32;
             button = button
                 .tooltip_show_delay(Duration::from_millis(FOOTER_TOOLTIP_DELAY_MS))
                 .tooltip(move |_window, cx| {
-                    overlays::tooltip_view(hint.clone(), theme, dark, high_contrast, cx)
+                    overlays::tooltip_view(hint.clone(), theme, dark, high_contrast, base_size, cx)
                 });
         }
         button = button
@@ -291,7 +300,26 @@ impl Panel {
                 };
                 (text, self.muted_color(), false)
             }
+            FooterStatusSource::Idle if self.nav.hint.is_some() && self.nav.row().is_some() => (
+                self.localize("↑↓ 选择　Enter 复制"),
+                self.muted_color(),
+                false,
+            ),
             FooterStatusSource::Idle => ("", self.muted_color(), false),
+        };
+        let response = self.copy.current().map(|v| v.response);
+        let (status_text, status_color, is_toast) = match response {
+            Some(Response::Expiring) if self.toast.is_none() => (
+                self.localize("已复制，即将刷新"),
+                self.toast_color(ToastKind::Warning),
+                true,
+            ),
+            Some(Response::Refreshed) if self.toast.is_none() => (
+                self.localize("验证码已刷新，请重新复制"),
+                self.toast_color(ToastKind::Warning),
+                true,
+            ),
+            _ => (status_text, status_color, is_toast),
         };
 
         let separator = self.separator_color();
@@ -308,7 +336,8 @@ impl Panel {
             self.footer_tooltip_hidden,
         );
 
-        let drag_inset_x = FOOTER_PADDING_X + FOOTER_BUTTON_SIZE * 2. + FOOTER_BUTTON_GAP + 10.;
+        let drag_inset_x = FOOTER_PADDING_X + FOOTER_BUTTON_SIZE * 2. + FOOTER_BUTTON_GAP + 3.;
+        let size = (self.font_size() as f32 - 2.).max(10.);
         let mut drag_region = div()
             .id("footer-drag-region")
             .absolute()
@@ -318,17 +347,68 @@ impl Panel {
             .justify_center()
             .left(px(drag_inset_x))
             .right(px(drag_inset_x));
-        if !self.overlay_open() {
+        if !self.overlay_open() && !self.copy.waiting() {
             drag_region = drag_region.window_control_area(gpui::WindowControlArea::Drag);
         }
-        if !status_text.is_empty() {
+        if let Some(wait) = self.copy.current().filter(|_| self.copy.waiting()) {
+            let ready = wait.response == Response::Ready;
+            let generation = wait.generation;
+            let remaining = wait.moment.period - self.now % wait.moment.period;
+            let label = if ready {
+                self.localize("新码已就绪，确认复制").to_owned()
+            } else if self.zh {
+                format!("等待 {remaining} 秒 · 取消")
+            } else {
+                format!("{remaining}s · Cancel")
+            };
+            drag_region = drag_region.child(
+                div()
+                    .id(ElementId::NamedInteger(
+                        if ready {
+                            "wait-confirm".into()
+                        } else {
+                            "wait-cancel".into()
+                        },
+                        generation,
+                    ))
+                    .track_focus(&self.wait_focus)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_2().border_color(rgba(self.theme.accent)))
+                    .cursor_pointer()
+                    .text_color(rgba(self.theme.accent))
+                    .text_size(px(size))
+                    .line_height(px(size + 3.))
+                    .text_center()
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(current) =
+                            this.copy.current().filter(|v| v.generation == generation)
+                        else {
+                            return;
+                        };
+                        if ready && current.response == Response::Ready {
+                            let id = current.id.clone();
+                            let revision = current.revision;
+                            this.copy_account_by_id(&id, revision, cx);
+                        } else {
+                            this.cancel_wait();
+                        }
+                        this.focus_search(window, cx);
+                    }))
+                    .child(label),
+            );
+        } else if !status_text.is_empty() {
             drag_region = drag_region.child(
                 div()
                     .min_w_0()
-                    .truncate()
+                    .text_center()
+                    .whitespace_normal()
+                    .line_clamp(2)
                     .font_family(FONT_FAMILY)
-                    .text_size(px(11.))
-                    .line_height(px(16.))
+                    .text_size(px(size))
+                    .line_height(px(size + 3.))
                     .font_weight(if is_toast {
                         FontWeight::MEDIUM
                     } else {
@@ -351,7 +431,7 @@ impl Panel {
         );
         let tooltip_add = self.localize("添加账户");
         let add_button = self.footer_button(
-            "footer-add-button",
+            0,
             tooltip_add,
             add_icon,
             add_colors,
@@ -393,14 +473,17 @@ impl Panel {
             self.localize("窗口置顶")
         };
         let pin_button = self.footer_button(
-            "footer-pin-button",
+            1,
             tooltip_pin,
             pin_icon,
             pin_colors,
             allow_tooltips,
             cx,
-            |this, _event, _window, cx| {
+            |this, event, window, cx| {
                 this.dismiss_footer_tooltips(cx);
+                if !matches!(event, ClickEvent::Keyboard(_)) {
+                    this.focus_search(window, cx);
+                }
                 // 只发出请求；实际层级由运行时设置后通过 set_window_pinned 回填。
                 cx.emit(ToggleWindowPin);
             },
@@ -421,15 +504,15 @@ impl Panel {
         }
         let tooltip_group = self.localize("分组管理");
         let group_button = self.footer_button(
-            "footer-group-button",
+            2,
             tooltip_group,
             group_icon,
             group_colors,
             allow_tooltips,
             cx,
-            |this, event: &ClickEvent, _window, cx| {
+            |this, event: &ClickEvent, window, cx| {
                 this.dismiss_footer_tooltips(cx);
-                this.toggle_group_menu(event.position(), cx);
+                this.toggle_group_menu(event.position(), window, cx);
             },
         );
 
@@ -445,7 +528,7 @@ impl Panel {
         );
         let tooltip_settings = self.localize("设置");
         let settings_button = self.footer_button(
-            "footer-settings-button",
+            3,
             tooltip_settings,
             settings_icon,
             settings_colors,

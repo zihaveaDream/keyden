@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/keyden-core", "crates/keyden-cli", "crates/keyden-app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 repository = "https://github.com/zihaveaDream/keyden"
 edition = "2021"
 license = "MIT"

@@ -48,25 +48,32 @@ pub struct Theme {
     pub accent: u32,
 }
 
+impl Theme {
+    /// Windows 高对比度下，窗口、卡片和输入框共用 COLOR_WINDOW。
+    pub fn high_contrast(self) -> bool {
+        self.panel == self.card && self.card == self.input
+    }
+}
+
 /// 生成浅色或深色调色板；glass 为真时仅调整面板与卡片透明度。
 pub fn palette(dark: bool, glass: bool) -> Theme {
     if dark {
-        let (panel_a, card_a) = if glass { (219u32, 230u32) } else { (255, 255) };
+        let (panel_a, card_a) = if glass { (226u32, 230u32) } else { (255, 255) };
         Theme {
-            panel: 0x1c1d26_00 | panel_a,
-            card: 0x262735_00 | card_a,
+            panel: 0x191a22_00 | panel_a,
+            card: 0x252630_00 | card_a,
             input: 0x2b2d3d_ff,
-            text: 0xf2f3f8_ff,
+            text: 0xf4f4fa_ff,
             code: 0x1f2130_ff,
-            accent: 0x7c7af0_ff,
+            accent: 0x9896ff_ff,
         }
     } else {
-        let (panel_a, card_a) = if glass { (209u32, 214u32) } else { (255, 255) };
+        let (panel_a, card_a) = if glass { (240u32, 214u32) } else { (255, 255) };
         Theme {
-            panel: 0xf2f3f7_00 | panel_a,
+            panel: 0xf5f5f8_00 | panel_a,
             card: 0xffffff_00 | card_a,
             input: 0xf4f5fa_ff,
-            text: 0x1d1d2b_ff,
+            text: 0x191923_ff,
             code: 0xf0f1f8_ff,
             accent: 0x5856d6_ff,
         }
@@ -93,12 +100,32 @@ pub fn with_alpha(color: u32, alpha: u32) -> u32 {
     (color & 0xffffff00) | (alpha & 0xff)
 }
 
-/// 填充强调色：深色主题向面板压暗约 18%，保证白色文字可读。
+/// 主操作的实底填充独立于强调文字与焦点线，保证白色文字可读。
 pub fn filled_accent(theme: Theme, dark: bool) -> u32 {
-    if dark {
-        mix(theme.accent, theme.panel | 0xff, 0.18)
+    if theme.high_contrast() {
+        theme.text
+    } else if dark {
+        0x6361ccff
     } else {
         theme.accent
+    }
+}
+
+/// 来源徽标、常规倒计时和置顶符号。
+pub fn source_color(dark: bool) -> u32 {
+    if dark {
+        0xa4a2ffff
+    } else {
+        0x5856d6ff
+    }
+}
+
+/// 复制确认及操作成功。
+pub fn success_color(dark: bool) -> u32 {
+    if dark {
+        0x59dfa0ff
+    } else {
+        0x15804bff
     }
 }
 
@@ -116,12 +143,12 @@ pub fn disabled_bg_color(dark: bool) -> u32 {
     }
 }
 
-/// 弱化正文与禁用态文字色：浅色 #5f6172、深色 #a8aabd，对比度不低于 4.5。
+/// 次要文字和禁用态文字色。
 pub fn muted_color(dark: bool) -> u32 {
     if dark {
-        0xa8aabdff
+        0xb4b6caff
     } else {
-        0x5f6172ff
+        0x626477ff
     }
 }
 
@@ -134,22 +161,14 @@ pub fn disabled_border_color(dark: bool) -> u32 {
     }
 }
 
-/// 面板上的次要文字色，对比度高于白底系统次要文字。
+/// 面板与卡片共用次要文字色。
 pub fn panel_muted_color(dark: bool) -> u32 {
-    if dark {
-        0xc2c4d8ff
-    } else {
-        0x4d4f5eff
-    }
+    muted_color(dark)
 }
 
 /// 普通控件描边（按钮、输入框）。
 pub fn button_border_color(dark: bool) -> u32 {
-    if dark {
-        0x3a3c50ff
-    } else {
-        0xd9dbe8ff
-    }
+    switch_track_color(dark)
 }
 
 /// 普通次按钮悬停底色。
@@ -191,18 +210,18 @@ pub fn track_color(dark: bool) -> u32 {
 /// 开关关闭时的轨道底色。
 pub fn switch_track_color(dark: bool) -> u32 {
     if dark {
-        0x4b4e66ff
+        0x727797ff
     } else {
-        0xb0b4c6ff
+        0x878ca1ff
     }
 }
 
-/// 风险提示文字色：深色 #ffb340，浅色 #874600。
+/// 剩余 6–10 秒和操作风险提示。
 pub fn warning_color(dark: bool) -> u32 {
     if dark {
-        0xffb340ff
+        0xffc56dff
     } else {
-        0x874600ff
+        0x925600ff
     }
 }
 
@@ -224,10 +243,10 @@ pub fn warning_border_color(dark: bool) -> u32 {
     }
 }
 
-/// 危险操作文字色：浅色 #b42318，深色 #ff908c。
+/// 临期、失败及危险操作文字。
 pub fn danger_color(dark: bool) -> u32 {
     if dark {
-        0xff908cff
+        0xff918dff
     } else {
         0xb42318ff
     }
@@ -268,33 +287,88 @@ pub fn danger_hover_bg(dark: bool) -> u32 {
 /// 500 ms 图标提示的本地化文本视图与延迟；仅 Windows GPUI 构建可用。
 #[cfg(windows)]
 pub mod tooltip {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::Duration;
 
-    use gpui::{div, prelude::*, px, rgba, AnyView, App, Context, Render, Window};
+    use gpui::{
+        canvas, div, prelude::*, px, rgba, AnyView, App, Context, DispatchPhase, Div,
+        MouseExitEvent, MouseMoveEvent, Render, Window,
+    };
 
     use super::{button_border_color, Theme, TEXT_FONT_FAMILY, TOOLTIP_DELAY_MS};
+
+    /// GPUI 原生管理延迟、点击、离开命中区与元素卸载；补充同一命中区内的移指撤销。
+    #[derive(Default)]
+    pub(crate) struct Dwell {
+        dismissed: Rc<Cell<bool>>,
+    }
+
+    impl Dwell {
+        pub(crate) fn display(&self, body: Div) -> Div {
+            if self.dismissed.get() {
+                return div();
+            }
+            let moved = self.dismissed.clone();
+            let exited = self.dismissed.clone();
+            body.relative().child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let origin = window.mouse_position();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                            if phase == DispatchPhase::Capture
+                                && event.position != origin
+                                && !moved.replace(true)
+                            {
+                                window.refresh();
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseExitEvent, phase, window, _| {
+                            if phase == DispatchPhase::Capture && !exited.replace(true) {
+                                window.refresh();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        }
+    }
 
     struct TooltipText {
         text: &'static str,
         theme: Theme,
         dark: bool,
+        base_size: f32,
+        dwell: Dwell,
     }
 
     impl Render for TooltipText {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgba(button_border_color(self.dark)))
-                .bg(rgba(self.theme.card))
-                .font_family(TEXT_FONT_FAMILY)
-                .text_size(px(11.))
-                .line_height(px(16.))
-                .text_color(rgba(self.theme.text))
-                .whitespace_nowrap()
-                .child(self.text)
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let size = (self.base_size * 12. / 13.).clamp(10., 16.);
+            let border = if self.theme.high_contrast() {
+                self.theme.text
+            } else {
+                button_border_color(self.dark)
+            };
+            self.dwell.display(
+                div()
+                    .max_w(window.viewport_size().width - px(24.))
+                    .whitespace_normal()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(border))
+                    .bg(rgba(self.theme.card | 0xff))
+                    .font_family(TEXT_FONT_FAMILY)
+                    .text_size(px(size))
+                    .line_height(px((size * 1.45).ceil()))
+                    .text_color(rgba(self.theme.text))
+                    .child(self.text),
+            )
         }
     }
 
@@ -304,8 +378,21 @@ pub mod tooltip {
     }
 
     /// 构造本地化图标提示视图；文本限定为静态本地化文案。
-    pub fn new_view(text: &'static str, theme: Theme, dark: bool, cx: &mut App) -> AnyView {
-        cx.new(|_| TooltipText { text, theme, dark }).into()
+    pub fn scaled_view(
+        text: &'static str,
+        theme: Theme,
+        dark: bool,
+        base_size: f32,
+        cx: &mut App,
+    ) -> AnyView {
+        cx.new(|_| TooltipText {
+            text,
+            theme,
+            dark,
+            base_size,
+            dwell: Dwell::default(),
+        })
+        .into()
     }
 }
 
@@ -365,10 +452,10 @@ mod tests {
     #[test]
     fn palette_light_solid_values() {
         let t = palette(false, false);
-        assert_eq!(t.panel, 0xf2f3f7ff);
+        assert_eq!(t.panel, 0xf5f5f8ff);
         assert_eq!(t.card, 0xffffffff);
         assert_eq!(t.input, 0xf4f5faff);
-        assert_eq!(t.text, 0x1d1d2bff);
+        assert_eq!(t.text, 0x191923ff);
         assert_eq!(t.code, 0xf0f1f8ff);
         assert_eq!(t.accent, 0x5856d6ff);
     }
@@ -376,21 +463,21 @@ mod tests {
     #[test]
     fn palette_dark_solid_values() {
         let t = palette(true, false);
-        assert_eq!(t.panel, 0x1c1d26ff);
-        assert_eq!(t.card, 0x262735ff);
+        assert_eq!(t.panel, 0x191a22ff);
+        assert_eq!(t.card, 0x252630ff);
         assert_eq!(t.input, 0x2b2d3dff);
-        assert_eq!(t.text, 0xf2f3f8ff);
+        assert_eq!(t.text, 0xf4f4faff);
         assert_eq!(t.code, 0x1f2130ff);
-        assert_eq!(t.accent, 0x7c7af0ff);
+        assert_eq!(t.accent, 0x9896ffff);
     }
 
     #[test]
     fn palette_glass_light_alpha() {
         let t = palette(false, true);
-        assert_eq!(t.panel, 0xf2f3f7d1);
+        assert_eq!(t.panel, 0xf5f5f8f0);
         assert_eq!(t.card, 0xffffffd6);
         assert_eq!(t.input, 0xf4f5faff);
-        assert_eq!(t.text, 0x1d1d2bff);
+        assert_eq!(t.text, 0x191923ff);
         assert_eq!(t.code, 0xf0f1f8ff);
         assert_eq!(t.accent, 0x5856d6ff);
     }
@@ -398,12 +485,56 @@ mod tests {
     #[test]
     fn palette_glass_dark_alpha() {
         let t = palette(true, true);
-        assert_eq!(t.panel, 0x1c1d26db);
-        assert_eq!(t.card, 0x262735e6);
+        assert_eq!(t.panel, 0x191a22e2);
+        assert_eq!(t.card, 0x252630e6);
         assert_eq!(t.input, 0x2b2d3dff);
-        assert_eq!(t.text, 0xf2f3f8ff);
+        assert_eq!(t.text, 0xf4f4faff);
         assert_eq!(t.code, 0x1f2130ff);
-        assert_eq!(t.accent, 0x7c7af0ff);
+        assert_eq!(t.accent, 0x9896ffff);
+    }
+
+    #[test]
+    fn semantic_slots_and_composited_contrast() {
+        assert_eq!(filled_accent(palette(true, false), true), 0x6361ccff);
+        assert_eq!(source_color(true), 0xa4a2ffff);
+        assert_eq!(switch_track_color(false), 0x878ca1ff);
+        assert_eq!(switch_track_color(true), 0x727797ff);
+        let composite = |bg, fg| mix(bg, fg, (fg & 255) as f32 / 255.);
+        for dark in [false, true] {
+            for glass in [false, true] {
+                let theme = palette(dark, glass);
+                assert!(!theme.high_contrast());
+                for desktop in [0x000000ff, 0xffffffff] {
+                    let panel = composite(desktop, theme.panel);
+                    let card = composite(panel, theme.card);
+                    assert!(contrast_ratio(muted_color(dark), panel) >= 4.5);
+                    assert!(contrast_ratio(switch_track_color(dark), card) >= 3.);
+                    assert!(contrast_ratio(button_border_color(dark), theme.input) >= 3.);
+                    assert!(contrast_ratio(theme.accent, panel) >= 3.);
+                    assert!(contrast_ratio(source_color(dark), theme.input) >= 4.5);
+                    for text in [
+                        theme.text,
+                        muted_color(dark),
+                        source_color(dark),
+                        success_color(dark),
+                        warning_color(dark),
+                        danger_color(dark),
+                    ] {
+                        assert!(contrast_ratio(text, card) >= 4.5);
+                    }
+                }
+            }
+        }
+        let system = Theme {
+            panel: 255,
+            input: 255,
+            card: 255,
+            code: 255,
+            text: 0xffffffff,
+            accent: 0xffff00ff,
+        };
+        assert!(system.high_contrast());
+        assert_eq!(filled_accent(system, false), system.text);
     }
 
     #[test]

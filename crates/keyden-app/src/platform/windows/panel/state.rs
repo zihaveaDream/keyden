@@ -16,8 +16,9 @@ use crate::platform::windows::placement::Rect;
 pub const HOVER_DELAY_MS: u64 = 150;
 /// 离开展开面板后自动收起延迟（毫秒）。
 pub const LEAVE_DELAY_MS: u64 = 300;
-/// 显隐滑动过渡约 120 毫秒。
+/// 贴边悬停展开时长；主动唤起直接展示完整内容。
 pub const TRANSITION_MS: u64 = 120;
+const COLLAPSE_MS: u64 = 80;
 /// 过渡动画帧间隔上限（毫秒）。
 pub const ANIMATION_FRAME_MS: u64 = 16;
 /// 指示线待机时前台全屏复查间隔（毫秒）；完全隐藏或展开时停止。
@@ -71,7 +72,12 @@ impl Transition {
 
 fn transition_duration(from_progress: f32, to_progress: f32) -> u64 {
     let distance = (to_progress - from_progress).abs().clamp(0.0, 1.0);
-    ((TRANSITION_MS as f32 * distance).round() as u64).max(1)
+    let duration = if to_progress < from_progress {
+        COLLAPSE_MS
+    } else {
+        TRANSITION_MS
+    };
+    ((duration as f32 * distance).round() as u64).max(1)
 }
 
 /// 可测试的面板显隐/停靠/置顶/全屏状态机。
@@ -381,7 +387,10 @@ impl PanelStateMachine {
             dock.as_ref().map(|d| d.monitor.clone()),
             outer,
         ) {
-            if !self.reduced_motion {
+            // 原生 expand_from_edge 也走 ExplicitShow，但使用非激活显示。
+            let immediate =
+                source == ShowSource::Explicit && activation == ShowActivation::Activate;
+            if !self.reduced_motion && !immediate {
                 let from_p = from_progress.unwrap_or(0.0);
                 if from_p < 1.0 {
                     let clip = reveal_clip(edge, target_outer, monitor.bounds, from_p);
@@ -731,6 +740,7 @@ impl PanelStateMachine {
             }
         };
         if (to_p - from_p).abs() <= f32::EPSILON {
+            self.animating = Some(tr);
             self.complete_transition(now_ms, outs);
             return;
         }
@@ -1309,14 +1319,12 @@ mod tests {
                 target: Some(top_dock()),
             },
         );
-        state.input(0, PanelInput::ExplicitShow { activated: true });
-        let reveal_gen = state.active_timer(PanelTimer::Animation).unwrap();
-        state.input(
-            TRANSITION_MS,
-            PanelInput::TransitionTick {
-                generation: reveal_gen,
-            },
-        );
+        let outs = state.input(0, PanelInput::ExplicitShow { activated: true });
+        assert!(!state.is_animating());
+        assert!(has_output(&outs, |o| matches!(
+            o,
+            PanelOutput::ApplyClip { rect: None }
+        )));
         let outs = state.input(
             TRANSITION_MS + 10,
             PanelInput::ExplicitHide {
@@ -1861,6 +1869,53 @@ mod tests {
     }
 
     #[test]
+    fn docked_show_distinguishes_active_toggle_from_edge_and_cancels_stale_collapse() {
+        let mut state = PanelStateMachine::new();
+        state.input(
+            0,
+            PanelInput::SetDock {
+                target: Some(top_dock()),
+            },
+        );
+        state.input(1, PanelInput::ExplicitShow { activated: false });
+        let hover = state.animating.as_ref().unwrap();
+        assert_eq!(hover.duration_ms, 120);
+        let gen = hover.generation;
+        state.input(121, PanelInput::TransitionTick { generation: gen });
+        state.input(
+            122,
+            PanelInput::ExplicitHide {
+                pointer_inside_trigger: false,
+            },
+        );
+        let hide = state.animating.as_ref().unwrap();
+        assert_eq!(hide.duration_ms, 80);
+        let gen = hide.generation;
+        let outputs = state.input(
+            150,
+            PanelInput::ToggleRequested {
+                pointer_inside_trigger: false,
+            },
+        );
+        assert!(has_output(&outputs, |o| matches!(
+            o,
+            PanelOutput::ApplyClip { rect: None }
+        )));
+        assert!(has_output(&outputs, |o| matches!(
+            o,
+            PanelOutput::RequestShow {
+                activation: ShowActivation::Activate,
+                ..
+            }
+        )));
+        assert!(!state.is_animating());
+        assert!(state
+            .input(202, PanelInput::TransitionTick { generation: gen })
+            .is_empty());
+        assert_eq!(state.visibility(), Visibility::Expanded);
+    }
+
+    #[test]
     fn 减少动态效果时直接切换且快速反向从当前进度接续() {
         // 减少动态效果：直接显示/隐藏，不启动动画计时。
         let mut state = PanelStateMachine::new();
@@ -1903,7 +1958,7 @@ mod tests {
             PanelOutput::ShowIndicator { .. }
         )));
 
-        // 动画进行中反向操作：取消旧世代，从当前进度接续。
+        // 悬停动画中反向操作：取消旧世代，从当前进度接续。
         let mut state = PanelStateMachine::new();
         state.input(
             0,
@@ -1911,7 +1966,12 @@ mod tests {
                 target: Some(top_dock()),
             },
         );
-        state.input(0, PanelInput::ExplicitShow { activated: true });
+        state.start_reveal(
+            0,
+            ShowActivation::NoActivate,
+            ShowSource::EdgeHover,
+            &mut Vec::new(),
+        );
         let outs = state.input(
             100,
             PanelInput::ExplicitHide {
@@ -1925,9 +1985,9 @@ mod tests {
                 timer: PanelTimer::Animation
             }
         )));
-        // 60ms 处完成一半，反向唤出。
+        // 约一半时反向唤出，接续剩余进度。
         let outs = state.input(
-            160,
+            140,
             PanelInput::TransitionTick {
                 generation: collapse_gen,
             },
@@ -1936,7 +1996,13 @@ mod tests {
             out,
             PanelOutput::ApplyClip { rect: Some(_) }
         )));
-        let outs = state.input(170, PanelInput::ExplicitShow { activated: true });
+        let mut outs = vec![];
+        state.start_reveal(
+            145,
+            ShowActivation::NoActivate,
+            ShowSource::PointerReturn,
+            &mut outs,
+        );
         assert!(has_output(&outs, |out| matches!(
             out,
             PanelOutput::RequestShow {
@@ -2275,8 +2341,9 @@ mod tests {
         )));
         assert_eq!(state.settled_visibility(), Visibility::Expanded);
         // 重复设置同一图钉层级不取消已有延迟计时。
-        let outs = state.input(1300, PanelInput::PanelPointerLeave);
+        assert!(!state.is_animating());
         let leave_gen = has_start_timer(&outs, PanelTimer::LeaveCollapse, LEAVE_DELAY_MS).unwrap();
+        state.input(1300, PanelInput::PanelPointerLeave);
         let outs = state.input(1310, PanelInput::SetPinned { pinned: false });
         assert!(outs.is_empty());
         assert_eq!(
@@ -2373,8 +2440,7 @@ mod tests {
         // 再次显式显示同样从干净基准开始，由原生同步输入决定进入/离开。
         state.input(2200, PanelInput::ExplicitShow { activated: true });
         assert!(!state.panel_pointer_inside());
-        let reveal = state.active_timer(PanelTimer::Animation).unwrap();
-        state.input(2320, PanelInput::TransitionTick { generation: reveal });
+        assert!(!state.is_animating());
 
         // 跨窗口拖动保护：移动期间离场不开始计时，保护结束后重新计满 300ms。
         let mut drag = InteractionProtection::default();
@@ -2413,15 +2479,8 @@ mod tests {
                 target: Some(top_dock()),
             },
         );
-        state.input(0, PanelInput::ExplicitShow { activated: true });
-        assert_eq!(state.active_timer(PanelTimer::LeaveCollapse), None);
-        let anim_gen = state.active_timer(PanelTimer::Animation).unwrap();
-        let outs = state.input(
-            TRANSITION_MS,
-            PanelInput::TransitionTick {
-                generation: anim_gen,
-            },
-        );
+        let outs = state.input(TRANSITION_MS, PanelInput::ExplicitShow { activated: true });
+        assert_eq!(state.active_timer(PanelTimer::Animation), None);
         // 指针在展开期间未被报告为在内：完成时应按“已在外部”布防 300ms 收起。
         let leave_gen = has_start_timer(&outs, PanelTimer::LeaveCollapse, LEAVE_DELAY_MS)
             .expect("reveal completion must arm leave timer when pointer outside");
@@ -2586,16 +2645,16 @@ mod tests {
             },
         );
         state.input(0, PanelInput::ExplicitShow { activated: true });
-        // 展开期间原生同步报告指针在内。
-        state.input(20, PanelInput::PanelPointerEnter);
+        // 主动展开后原生同步报告指针在内，立即撤销移离计时。
+        let outs = state.input(20, PanelInput::PanelPointerEnter);
         assert!(state.panel_pointer_inside());
-        let anim_gen = state.active_timer(PanelTimer::Animation).unwrap();
-        let outs = state.input(
-            TRANSITION_MS,
-            PanelInput::TransitionTick {
-                generation: anim_gen,
-            },
-        );
+        assert!(!state.is_animating());
+        assert!(has_output(&outs, |out| matches!(
+            out,
+            PanelOutput::CancelTimer {
+                timer: PanelTimer::LeaveCollapse
+            }
+        )));
         assert_eq!(state.active_timer(PanelTimer::LeaveCollapse), None);
         assert!(!has_output(&outs, |out| matches!(
             out,

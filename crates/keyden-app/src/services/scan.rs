@@ -5,6 +5,7 @@
 //! - `cancelled`：取消标志已置位
 //! - `text_too_large`：文本超过 1 MiB
 //! - `too_many_lines`：非空行超过 4096 条
+//! - `too_many_accounts`：迁移展开后的账户数超过单次写入上限
 //! - `clipboard_unavailable`：剪贴板无法打开或读取失败
 //! - `clipboard_empty`：剪贴板既无图片，也无非空文本
 //! - `file_read_failed`：图片文件无法读取
@@ -20,6 +21,7 @@
 //! 合并后按原始行号升序记入 `failed_lines`；`otpauth://` 与
 //! `otpauth-migration://` 合法长行在 1 MiB 总上限内允许超过 4096 字节。
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +30,9 @@ use image::{ImageFormat, ImageReader, Limits};
 use keyden_core::import_export::{parse_paste_text, ParsedEntry};
 use keyden_core::models::Vault;
 use keyden_core::qr;
+
+use super::draft::Draft;
+use super::vault::MAX_BATCH_TOKENS;
 
 /// 扫描来源。
 #[derive(Clone)]
@@ -42,7 +47,7 @@ pub enum Source {
     Screen,
 }
 
-/// 扫描结果：条目与 `failed_lines`、`vault_duplicates` 一一对齐。
+/// 扫描结果：重复标记与账户一一对齐，坏行按原文单独计数。
 #[derive(Clone)]
 pub struct ScanResult {
     /// 已展开的解析条目，`duplicate_of` 已按输入内首次出现索引重算。
@@ -265,7 +270,7 @@ fn text_from_screen(cancel: &AtomicBool) -> Result<String, String> {
     }
 }
 
-/// 文本解析：超长行先置空保留行号，核心标注批内重复，库内重复单独统计。
+/// 按原行交给核心解析。先校验再分配候选序号，避免无效的首项挡住后面的有效账户。
 fn parse_text_result(
     text: &str,
     existing: &Vault,
@@ -284,32 +289,45 @@ fn parse_text_result(
         return Err("too_many_lines".to_string());
     }
 
-    let mut sanitized = String::with_capacity(text.len());
-    let mut overlong_lines: Vec<usize> = Vec::new();
-    for (idx, line) in text.split('\n').enumerate() {
-        if idx > 0 {
-            sanitized.push('\n');
+    let empty = Vault::new();
+    let mut entries = Vec::with_capacity(non_empty_lines);
+    let mut failed_lines = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        check_cancel(cancel)?;
+        if line.trim().is_empty() {
+            continue;
         }
-        if !line.trim().is_empty() && line.len() > MAX_LINE_BYTES && !is_long_otpauth_line(line) {
-            overlong_lines.push(idx + 1);
-        } else {
-            sanitized.push_str(line);
+        if line.len() > MAX_LINE_BYTES && !is_long_otpauth_line(line) {
+            failed_lines.push(idx + 1);
+            continue;
+        }
+        let (parsed, _) = parse_paste_text(line, &empty);
+        if entries.len() + parsed.len() > MAX_BATCH_TOKENS {
+            return Err("too_many_accounts".to_owned());
+        }
+        let mut invalid = parsed.is_empty();
+        for item in parsed {
+            check_cancel(cancel)?;
+            if Draft::validate_import(&item.token).is_ok() {
+                entries.push(item);
+            } else {
+                invalid = true;
+            }
+        }
+        if invalid {
+            failed_lines.push(idx + 1);
         }
     }
 
-    check_cancel(cancel)?;
-    let (entries, mut failed_lines) = parse_paste_text(&sanitized, &Vault::new());
-    check_cancel(cancel)?;
-
-    // 合并超长行号并按原始行号排序。
-    failed_lines.extend(overlong_lines);
-    failed_lines.sort_unstable();
-
+    let mut first = HashMap::with_capacity(entries.len());
     let known = existing.secret_index();
-    let vault_duplicates = entries
-        .iter()
-        .map(|e| known.contains(e.token.secret.as_str()))
-        .collect();
+    let mut vault_duplicates = Vec::with_capacity(entries.len());
+    for (index, item) in entries.iter_mut().enumerate() {
+        let secret = item.token.secret.as_str();
+        let original = *first.entry(secret).or_insert(index);
+        item.duplicate_of = (original != index).then_some(original);
+        vault_duplicates.push(known.contains(secret));
+    }
 
     check_cancel(cancel)?;
     Ok(ScanResult {
@@ -379,6 +397,64 @@ mod tests {
         assert!(result.entries[1].token.secret == "MFRGGZDF");
         assert_eq!(result.failed_lines, vec![3, 4, 5]);
         assert_eq!(result.vault_duplicates, vec![false, false]);
+    }
+
+    #[test]
+    fn invalid_parameters_keep_source_numbers_and_do_not_reserve_keys() {
+        let text = concat!(
+            "otpauth://totp/Bad?secret=JBSWY3DP&period=0\r\n\n",
+            "otpauth://totp/Bad?secret=JBSWY3DP&digits=10\n",
+            "otpauth://totp/Bad?secret=!\n",
+            "JBSWY3DP\nJBSWY3DP\n",
+        );
+        let result = parse_text_result(text, &Vault::new(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.failed_lines, [1, 3, 4]);
+        assert_eq!(result.entries.len(), 2);
+        assert_eq!(result.entries[0].duplicate_of, None);
+        assert_eq!(result.entries[1].duplicate_of, Some(0));
+    }
+
+    #[test]
+    fn expanded_migration_respects_single_write_limit() {
+        let two = migration_url(&[
+            otp_parameters(b"one", "Issuer:one", 2),
+            otp_parameters(b"two", "Issuer:two", 2),
+        ]);
+        let text = format!("{two}\n").repeat(MAX_BATCH_TOKENS / 2 + 1);
+        assert_eq!(
+            parse_text_result(&text, &Vault::new(), &AtomicBool::new(false))
+                .err()
+                .as_deref(),
+            Some("too_many_accounts")
+        );
+    }
+
+    #[test]
+    fn mixed_migration_counts_accounts_and_bad_input_lines_separately() {
+        let params: Vec<_> = (0_u64..12)
+            .map(|index| {
+                let key = if index == 11 { 3 } else { index };
+                otp_parameters(&key.to_le_bytes(), &format!("Issuer:account{index}"), 2)
+            })
+            .collect();
+        let mut vault = Vault::new();
+        let existing = keyden_core::base32::encode(&5_u64.to_le_bytes());
+        vault
+            .add_token(Token::new("Issuer", "existing", "", &existing))
+            .unwrap();
+        let text = format!("{}\n\ninvalid!!!\n", migration_url(&params));
+        let result = parse_text_result(&text, &vault, &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.entries.len(), 12);
+        assert_eq!(result.failed_lines, [3]);
+        assert_eq!(result.entries[11].duplicate_of, Some(3));
+        assert!(result.vault_duplicates[5]);
+        let available = result
+            .entries
+            .iter()
+            .zip(&result.vault_duplicates)
+            .filter(|(entry, known)| entry.duplicate_of.is_none() && !**known)
+            .count();
+        assert_eq!(available, 10);
     }
 
     #[test]

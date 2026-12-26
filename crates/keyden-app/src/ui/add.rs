@@ -1,7 +1,5 @@
-//! 03B-3 添加账户与向导实体：粘贴 / 剪贴板 / 图片 / 全屏扫描与批量确认。
-//! 不直接写入保管库：扫描在后台执行，提交通过 `AddEvent::Submit` 交给父层，
-//! 结果经 `batch_result` 回交。界面只展示服务商、账户、来源与失败行号，
-//! 不显示密钥，不输出原始输入。
+//! 扫描与粘贴共用后台识别；候选按原索引核对，写入由父层单写队列完成。
+mod review;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -10,63 +8,94 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, hsla, linear_color_stop, linear_gradient, px, rgba, App, Context, CursorStyle, Div,
-    Entity, EventEmitter, Focusable, FontWeight, KeyDownEvent, Render, Stateful, Subscription,
-    Task, Window,
+    div, px, rgba, App, Context, CursorStyle, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, ListAlignment, ListState, Render, ScrollHandle, Stateful,
+    Subscription, Task, Window,
 };
 use keyden_core::models::{Token, Vault};
 
 use super::controls::paste::PasteBox;
 use super::theme::{
-    avatar_hues, button_border_color, button_hover_bg, disabled_bg_color, disabled_border_color,
-    filled_accent, muted_color, panel_muted_color, separator_color, tooltip, InteractionGuard,
+    button_border_color, button_hover_bg, danger_color, disabled_bg_color, disabled_border_color,
+    filled_accent, mix, muted_color, panel_muted_color, tooltip, track_color, InteractionGuard,
     Theme, ICON_FONT_FAMILY, TEXT_FONT_FAMILY,
 };
 use crate::services::scan::{self, ScanResult, Source};
 use crate::services::vault::BatchStats;
+use review::Metadata;
 
-/// 面板字体族：统一引用主题的微软雅黑常量。
-const FONT_FAMILY: &str = TEXT_FONT_FAMILY;
-/// 图标字体族（与主面板一致）。
-const ICON_FONT: &str = ICON_FONT_FAMILY;
-/// 返回图标字形。
-const ICON_BACK: &str = "\u{e72b}";
-/// 铅笔（手动添加）图标字形。
-const ICON_EDIT: &str = "\u{e70f}";
-/// 根面板圆角。
-const PANEL_RADIUS: f32 = 10.;
-/// 固定头部高度。
-const HEADER_HEIGHT: f32 = 52.;
-/// 头部左右内边距。
-const HEADER_PADDING_X: f32 = 12.;
-/// 头部控件间距。
-const HEADER_GAP: f32 = 8.;
-/// 正文左右内边距。
-const BODY_PADDING_X: f32 = 12.;
-/// 正文顶部内边距。
-const BODY_PADDING_TOP: f32 = 8.;
-/// 正文底部留白，保证最后一行与按钮完整滚入视口。
-const BODY_PADDING_BOTTOM: f32 = 14.;
-/// 控件与区块间距。
 const GAP: f32 = 8.;
-/// 控件与卡片圆角。
-const CONTROL_RADIUS: f32 = 10.;
-/// 按钮圆角。
-const BUTTON_RADIUS: f32 = 9.;
-/// 按钮高度。
-const BUTTON_HEIGHT: f32 = 32.;
-/// 图标按钮边长。
-const ICON_BUTTON_SIZE: f32 = 28.;
-/// 头像边长。
-const AVATAR_SIZE: f32 = 34.;
-/// 正文字号。
+const INSET: f32 = 12.;
 const FONT_SIZE: f32 = 13.;
-/// 辅助说明字号。
-const HINT_SIZE: f32 = 11.;
-/// 深色错误文字颜色。
-const ERROR_DARK: u32 = 0xff90_8cff;
-/// 浅色错误文字颜色。
-const ERROR_LIGHT: u32 = 0xb423_18ff;
+const HINT_SIZE: f32 = 12.;
+
+fn glyph(symbol: &'static str, size: f32) -> Div {
+    div()
+        .flex_none()
+        .font_family(ICON_FONT_FAMILY)
+        .text_size(px(size))
+        .line_height(px(size + 2.))
+        .child(symbol)
+}
+
+/// 取景框和定位点使用本地矢量路径，保持与托盘面板的线性图标一致。
+fn scan_mark(theme: Theme, scale: f32) -> Div {
+    let contrast = theme.high_contrast();
+    let color = if contrast { theme.text } else { theme.accent };
+    let bg = if contrast {
+        theme.card
+    } else {
+        mix(theme.card, theme.accent, 0.12)
+    };
+    div()
+        .flex_none()
+        .size(px(40. * scale))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(INSET))
+        .bg(rgba(bg))
+        .when(contrast, |tile| tile.border_1().border_color(rgba(color)))
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let point =
+                        |x: f32, y: f32| bounds.origin + gpui::point(px(x * scale), px(y * scale));
+                    let mut path = gpui::PathBuilder::stroke(px(1.7 * scale));
+                    for (x, y, dx, dy) in [
+                        (2., 2., 1., 1.),
+                        (22., 2., -1., 1.),
+                        (2., 22., 1., -1.),
+                        (22., 22., -1., -1.),
+                    ] {
+                        path.move_to(point(x + dx * 5., y));
+                        path.line_to(point(x, y));
+                        path.line_to(point(x, y + dy * 5.));
+                    }
+                    if let Ok(frame) = path.build() {
+                        window.paint_path(frame, rgba(color));
+                    }
+                    for (x, y, edge) in [
+                        (6., 6., 5.),
+                        (13., 6., 5.),
+                        (6., 13., 5.),
+                        (13., 13., 2.),
+                        (16., 16., 2.),
+                    ] {
+                        let rect = gpui::Bounds::new(
+                            point(x, y),
+                            gpui::size(px(edge * scale), px(edge * scale)),
+                        );
+                        window.paint_quad(
+                            gpui::fill(rect, rgba(color)).corner_radii(px(0.75 * scale)),
+                        );
+                    }
+                },
+            )
+            .size(px(24. * scale)),
+        )
+}
 
 /// 添加页对外事件；不派生 Debug，避免输出含密钥的 Token。
 pub enum AddEvent {
@@ -75,27 +104,59 @@ pub enum AddEvent {
     /// 保留的最小化事件以兼容父层；子页已移除独立最小化图标。
     #[allow(dead_code)]
     Hide,
-    /// 点击铅笔，请求手动新建账户。
+    /// 切换到手动新建，原粘贴上下文保持不变。
     Manual,
-    /// 点击选择图片，等待父层回交 `image_selected`。
-    ChooseImage,
+    /// 选择图片与提交分别带有本页面单调递增的请求号。
+    ChooseImage(u64),
     /// 提交待处理项（单加只含当前项，全部添加含全部待处理项）。
-    Submit(Vec<Token>),
+    Submit(u64, Vec<Token>),
 }
 
-/// 添加账户与向导实体。
+/// 只接受当前请求的首份回执；不同页面由父层按发起实体隔离。
+#[derive(Default)]
+struct Request {
+    next: u64,
+    pending: Option<u64>,
+}
+
+impl Request {
+    fn issue(&mut self) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.pending = Some(self.next);
+        self.next
+    }
+
+    fn accept(&mut self, id: u64) -> bool {
+        if self.pending != Some(id) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
 pub struct AddView {
     vault: Arc<Vault>,
     theme: Theme,
     dark: bool,
     zh: bool,
+    scale: f32,
+    /// 多条结果只为当前编辑行创建输入实体，列表本身保持虚拟化。
+    detail: Option<Metadata>,
+    list: ListState,
+    list_focus: FocusHandle,
+    done_focus: FocusHandle,
+    cursor: usize,
+    focus_pending: bool,
+    body_scroll: ScrollHandle,
     paste: Entity<PasteBox>,
     state: AddState,
     tracker: ScanTracker,
+    paste_revision: u64,
     /// 前台等待任务，仅用于在重扫或返回时取消；不在此任务回调内丢弃自身。
     scan_task: Option<Task<()>>,
-    /// 已发出 ChooseImage，正在等待 image_selected 回交。
-    awaiting_image: bool,
+    image_request: Request,
+    write_request: Request,
     /// 固定本地化提示，不携带原始输入。
     error: Option<&'static str>,
     /// 头部图标提示门：手动添加弹层存在期间抑制提示，回到页面时恢复。
@@ -137,21 +198,43 @@ impl AddView {
         theme: Theme,
         dark: bool,
         zh: bool,
+        font_size: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let paste = cx.new(|cx| PasteBox::new(zh, theme, cx));
-        let paste_subscription = cx.observe(&paste, |_this, _paste, cx| cx.notify());
+        let scale = font_size as f32 / FONT_SIZE;
+        let paste = cx.new(|cx| PasteBox::new(zh, theme, dark, scale, cx));
+        let paste_subscription = cx.observe(&paste, |this, paste, cx| {
+            let revision = paste.read(cx).revision();
+            if this.paste_revision != revision {
+                this.paste_revision = revision;
+                if this.tracker.is_active() {
+                    this.cancel_scan();
+                }
+                this.error = None;
+            }
+            cx.notify();
+        });
         let view = Self {
             vault,
             theme,
             dark,
             zh,
+            scale,
+            detail: None,
+            list: ListState::new(0, ListAlignment::Top, px(80.)),
+            list_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            done_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            cursor: 0,
+            focus_pending: false,
+            body_scroll: ScrollHandle::new(),
             paste,
             state: AddState::new(),
             tracker: ScanTracker::new(),
+            paste_revision: 0,
             scan_task: None,
-            awaiting_image: false,
+            image_request: Request::default(),
+            write_request: Request::default(),
             error: None,
             tooltip_gate: TooltipGate::default(),
             _paste_subscription: paste_subscription,
@@ -160,10 +243,17 @@ impl AddView {
         view
     }
 
-    /// 聚焦自身的多行粘贴区；编辑器取消或从隐藏恢复时也解除头部提示抑制。
+    /// 恢复对应阶段焦点，避免将按键发送给不在界面上的粘贴框。
     pub fn focus_paste(&self, window: &mut Window, cx: &mut Context<Self>) {
         let restored = self.tooltip_gate.restore();
-        let focus_handle = self.paste.read(cx).focus_handle(cx);
+        let focus_handle = match self.state.phase {
+            Phase::Paste => self.paste.read(cx).focus_handle(cx),
+            Phase::Done => self.done_focus.clone(),
+            Phase::Wizard => match &self.detail {
+                Some(detail) => detail.inputs[0].read(cx).focus_handle(cx),
+                None => self.list_focus.clone(),
+            },
+        };
         window.focus(&focus_handle, cx);
         if restored {
             cx.notify();
@@ -173,14 +263,14 @@ impl AddView {
     /// 图片选择回交：取消不报错，选中后扫描，失败显示固定提示。
     pub fn image_selected(
         &mut self,
+        generation: u64,
         result: Result<Option<PathBuf>, String>,
         cx: &mut Context<Self>,
     ) {
         // 非等待态（已返回、已取消或重复回交）直接忽略。
-        if !self.awaiting_image {
+        if !self.image_request.accept(generation) {
             return;
         }
-        self.awaiting_image = false;
         match result {
             Ok(Some(path)) => self.start_scan(Source::Image(path), cx),
             Ok(None) => cx.notify(),
@@ -194,11 +284,12 @@ impl AddView {
     /// 批量写入回交：成功按 BatchStats 原始索引更新进度，失败保留待处理项可重试。
     pub fn batch_result(
         &mut self,
+        generation: u64,
         result: Result<BatchStats, String>,
         vault: Arc<Vault>,
         cx: &mut Context<Self>,
     ) {
-        if !self.state.is_submitting() {
+        if !self.write_request.accept(generation) || !self.state.is_submitting() {
             return;
         }
         match self.state.apply_batch_result(result) {
@@ -206,9 +297,11 @@ impl AddView {
                 // 仅在保存成功后替换扫描所用的保管库快照。
                 self.vault = vault;
                 self.error = None;
+                self.advance(cx);
             }
             BatchOutcome::Failed => {
                 self.error = Some(Labels::new(self.zh).save_failed);
+                self.focus_pending = true;
             }
             BatchOutcome::Ignored => {}
         }
@@ -219,12 +312,14 @@ impl AddView {
     pub fn cancel_scan(&mut self) {
         self.tracker.cancel_current();
         let _ = self.scan_task.take();
-        self.awaiting_image = false;
+        self.image_request.pending = None;
     }
 
     /// 是否正在扫描、等待选图或提交。
     fn is_busy(&self) -> bool {
-        self.tracker.is_active() || self.awaiting_image || self.state.is_submitting()
+        self.tracker.is_active()
+            || self.image_request.pending.is_some()
+            || self.state.is_submitting()
     }
 
     /// 对外可读的忙碌状态：扫描、等待选图或提交中。
@@ -235,7 +330,19 @@ impl AddView {
     /// 读取页内交互保护条件：忙碌、粘贴区编辑/选区拖动与输入法组合。
     #[allow(dead_code)] // 供集成运行时读取，本树仅单测覆盖。
     pub fn interaction_guard(&self, window: &Window, cx: &App) -> InteractionGuard {
-        let mut guard = self.paste.read(cx).interaction_guard(window);
+        let mut guard = if self.state.phase == Phase::Paste {
+            self.paste.read(cx).interaction_guard(window)
+        } else {
+            InteractionGuard::default()
+        };
+        if let Some(detail) = &self.detail {
+            for field in &detail.inputs {
+                let flags = field.read(cx).interaction_guard(window);
+                guard.composing |= flags.composing;
+                guard.dragging |= flags.dragging;
+                guard.editing |= flags.editing;
+            }
+        }
         guard.busy = self.busy();
         guard
     }
@@ -248,7 +355,7 @@ impl AddView {
 
     /// 解析粘贴区文本：空文本或忙碌时忽略。
     fn parse_paste(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || self.paste.read(cx).composing() {
             return;
         }
         let text = self.paste.read(cx).text().to_owned();
@@ -258,40 +365,26 @@ impl AddView {
         self.start_scan(Source::Text(text), cx);
     }
 
-    /// 扫描剪贴板：忙碌时忽略。
-    fn scan_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            return;
-        }
-        self.start_scan(Source::Clipboard, cx);
-    }
-
-    /// 全屏识别仅由该按钮点击触发：忙碌时忽略。
-    fn scan_screen(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            return;
-        }
-        self.start_scan(Source::Screen, cx);
-    }
-
     /// 选择图片：只发出 ChooseImage，不自行打开对话框。
     fn choose_image(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.state.phase != Phase::Paste || self.image_request.pending.is_some() {
             return;
         }
+        self.cancel_scan();
         self.error = None;
-        self.awaiting_image = true;
-        cx.emit(AddEvent::ChooseImage);
+        let request = self.image_request.issue();
+        cx.emit(AddEvent::ChooseImage(request));
         cx.notify();
     }
 
     /// 启动单次后台扫描：先取消旧任务并递增代次，前台弱引用凭代次丢弃过期结果。
     fn start_scan(&mut self, source: Source, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.state.phase != Phase::Paste || self.image_request.pending.is_some() {
             return;
         }
         self.error = None;
         let (generation, cancel) = self.tracker.begin();
+        self.paste_revision = self.paste.read(cx).revision();
         let vault = self.vault.clone();
         let background = cx
             .background_executor()
@@ -317,6 +410,10 @@ impl AddView {
         if !self.tracker.accept(generation) {
             return;
         }
+        if self.paste_revision != self.paste.read(cx).revision() {
+            cx.notify();
+            return;
+        }
         match result {
             Ok(scan_result) => {
                 if scan_result.entries.is_empty() && scan_result.failed_lines.is_empty() {
@@ -324,6 +421,9 @@ impl AddView {
                     self.error = Some(Labels::new(self.zh).nothing_valid);
                 } else {
                     self.state.apply_scan_result(scan_result);
+                    self.list
+                        .reset_with_uniform_height(self.state.entries.len(), px(84. * self.scale));
+                    self.advance(cx);
                     self.error = None;
                 }
             }
@@ -338,92 +438,127 @@ impl AddView {
         cx.notify();
     }
 
-    /// 单加：只提交当前待处理项，提交期间禁止重复操作。
-    fn submit_single(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+    /// 单加只提交正在核对的行；批量写入只取当前勾选且待处理的原索引。
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() || !self.save_metadata(cx) {
             return;
         }
-        let Some(tokens) = self.state.begin_single() else {
-            return;
+        let submission = if let Some(detail) = &self.detail {
+            self.state.begin_single(detail.index)
+        } else {
+            self.state.begin_all()
         };
+        let Some(tokens) = submission else { return };
         self.error = None;
-        cx.emit(AddEvent::Submit(tokens));
+        let request = self.write_request.issue();
+        cx.emit(AddEvent::Submit(request, tokens));
         cx.notify();
     }
 
-    /// 全部添加：只提交当前全部待处理项。
-    fn submit_all(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            return;
-        }
-        let Some(tokens) = self.state.begin_all() else {
+    fn skip(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.detail.as_ref().map(|detail| detail.index) else {
             return;
         };
-        self.error = None;
-        cx.emit(AddEvent::Submit(tokens));
-        cx.notify();
-    }
-
-    /// 跳过当前待处理项；提交期间或非向导阶段忽略。
-    fn skip_current(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            return;
-        }
-        if self.state.skip_current() {
+        if self.state.skip(index) {
             self.error = None;
+            self.advance(cx);
             cx.notify();
         }
     }
 
-    /// Esc 键处理：输入法组合中交给输入法处理；提交期间拦截；其余按返回取消扫描并复位。
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held || event.keystroke.key.as_str() != "escape" {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        let composing = self.interaction_guard(window, cx).composing;
+        if key == "escape" {
+            match escape_action(self.state.is_submitting(), composing) {
+                EscapeAction::Ignore => {}
+                EscapeAction::Consume => cx.stop_propagation(),
+                EscapeAction::Back => {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        self.request_back(cx);
+                    }
+                }
+            }
             return;
         }
-        let composing = self.paste.read(cx).composing();
-        match escape_action(self.state.is_submitting(), composing) {
-            EscapeAction::Ignore => {}
-            EscapeAction::Consume => cx.stop_propagation(),
-            EscapeAction::Back => {
-                cx.stop_propagation();
-                self.request_back(cx);
+        if composing || self.state.is_submitting() {
+            return;
+        }
+        if key == "tab" {
+            cx.stop_propagation();
+            if modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
             }
+            if self.state.phase == Phase::Paste {
+                if self.paste.read(cx).focus_handle(cx).is_focused(window) {
+                    self.body_scroll.scroll_to_item(2);
+                } else {
+                    self.body_scroll.scroll_to_item(0);
+                }
+            } else if let Some(detail) = &self.detail {
+                if let Some(i) = detail
+                    .inputs
+                    .iter()
+                    .position(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                {
+                    self.body_scroll.scroll_to_item(i + 1);
+                }
+            }
+        } else if key == "enter"
+            && modifiers.control
+            && !modifiers.shift
+            && !modifiers.alt
+            && self.state.phase == Phase::Paste
+        {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.parse_paste(cx);
+            }
+        } else if self.list_focus.is_focused(window) && !modifiers.modified() {
+            self.review_key(key, event.is_held, cx);
         }
     }
 
-    /// 返回：提交期间禁止关闭，其余情况取消扫描、复位并返回。
+    /// 返回优先结束识别或回到候选列表，重新粘贴时保留输入供修正坏行。
     fn request_back(&mut self, cx: &mut Context<Self>) {
-        if self.state.is_submitting() {
+        if self.state.is_submitting() || self.image_request.pending.is_some() {
             return;
         }
-        self.reset(cx);
-        cx.emit(AddEvent::Back);
+        if self.tracker.is_active() {
+            self.cancel_scan();
+            self.focus_pending = true;
+        } else if self.state.phase == Phase::Wizard {
+            if self.detail.is_some() && self.state.entries.len() > 1 {
+                self.return_to_review(cx);
+            } else {
+                self.repaste(cx);
+            }
+        } else {
+            self.cancel_scan();
+            self.paste.update(cx, |paste, cx| paste.clear(cx));
+            cx.emit(AddEvent::Back);
+        }
         cx.notify();
     }
 
-    /// 完成：结束页返回列表，行为与返回一致。
-    fn finish(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            return;
-        }
-        self.request_back(cx);
-    }
-
-    /// 重新粘贴：清空本轮结果与粘贴区，回到粘贴页（全重复/全坏行可用）。
     fn repaste(&mut self, cx: &mut Context<Self>) {
         if self.is_busy() {
             return;
         }
         self.state.reset();
         self.error = None;
-        self.paste.update(cx, |paste, cx| paste.clear(cx));
+        self.detail = None;
+        self.body_scroll = ScrollHandle::new();
+        self.focus_pending = true;
         cx.notify();
     }
 
-    /// 手动新建：忙碌时忽略；发出 Manual 前先抑制头部图标提示并立即重绘，
-    /// 让 GPUI 撤销现有/待出现的 tooltip，编辑器存在期间不再挂载提示。
     fn request_manual(&mut self, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || self.state.phase != Phase::Paste {
             return;
         }
         if self.tooltip_gate.suppress() {
@@ -432,456 +567,378 @@ impl AddView {
         cx.emit(AddEvent::Manual);
     }
 
-    /// 取消在途扫描并复位全部向导状态与粘贴区文本。
-    fn reset(&mut self, cx: &mut Context<Self>) {
-        self.tracker.cancel_current();
-        let _ = self.scan_task.take();
-        self.awaiting_image = false;
-        self.state.reset();
-        self.error = None;
-        self.paste.update(cx, |paste, cx| paste.clear(cx));
-    }
-
-    /// 当前状态提示：扫描、选图或保存中，均使用固定本地化文案。
-    fn status_text(&self, labels: &Labels) -> Option<&'static str> {
-        if self.tracker.is_active() {
-            Some(labels.scanning)
-        } else if self.awaiting_image {
-            Some(labels.choosing)
-        } else if self.state.is_submitting() {
-            Some(labels.saving)
+    fn text(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.zh {
+            zh
         } else {
-            None
+            en
         }
     }
 
-    /// 固定头部：返回、标题与铅笔手动；右上角只保留手动入口，不再提供独立最小化图标。
-    fn render_header(&self, theme: Theme, labels: &Labels, cx: &mut Context<Self>) -> Div {
-        let locked = self.state.is_submitting();
-        let busy = self.is_busy();
-        let allow_tooltip = self.tooltip_gate.allowed();
+    fn hint_color(&self) -> u32 {
+        if self.theme.high_contrast() {
+            self.theme.text
+        } else {
+            panel_muted_color(self.dark)
+        }
+    }
+
+    fn note(&self, text: impl Into<String>, error: bool) -> Div {
+        let color = if error && !self.theme.high_contrast() {
+            danger_color(self.dark)
+        } else {
+            self.hint_color()
+        };
         div()
             .flex_none()
-            .h(px(HEADER_HEIGHT))
             .w_full()
-            .px(px(HEADER_PADDING_X))
+            .whitespace_normal()
+            .text_size(px(HINT_SIZE * self.scale))
+            .line_height(px(17. * self.scale))
+            .text_color(rgba(color))
+            .child(text.into())
+    }
+
+    fn render_header(&self, labels: &Labels, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let dark = self.dark;
+        let font = FONT_SIZE * self.scale;
+        let hint = labels.back;
+        let title = match self.state.phase {
+            Phase::Paste => labels.title,
+            Phase::Wizard => self.text("核对账户", "Review accounts"),
+            Phase::Done => self.text("添加结果", "Results"),
+        };
+        let back = div()
+            .id("add-back")
+            .occlude()
+            .flex_none()
+            .size(px(32.))
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(HEADER_GAP))
-            .child(Self::icon_button(
-                "add-back",
-                ICON_BACK,
-                labels.back,
-                theme,
-                self.dark,
-                locked,
-                allow_tooltip,
-                cx,
-                |this, cx| this.request_back(cx),
-            ))
+            .justify_center()
+            .rounded(px(8.))
+            .font_family(ICON_FONT_FAMILY)
+            .text_size(px(font))
+            .border_1()
+            .border_color(rgba(0))
+            .child("\u{e72b}")
+            .when(!self.state.is_submitting(), |button| {
+                button
+                    .tab_index(0)
+                    .focus_visible(|style| style.border_color(rgba(theme.accent)))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |style| style.bg(rgba(button_hover_bg(dark))))
+                    .when(self.tooltip_gate.allowed(), |b| {
+                        b.tooltip(move |_window, cx| {
+                            tooltip::scaled_view(hint, theme, dark, font, cx)
+                        })
+                        .tooltip_show_delay(tooltip::delay())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.request_back(cx)))
+            });
+        div()
+            .flex_none()
+            .h(px((52. * self.scale).max(44.)))
+            .w_full()
+            .px(px(INSET))
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .child(back)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_center()
-                    .text_size(px(FONT_SIZE))
+                    .text_size(px(16. * self.scale))
+                    .line_height(px(22. * self.scale))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgba(theme.text))
-                    .child(labels.title),
+                    .child(title),
             )
-            .child(Self::icon_button(
-                "add-manual",
-                ICON_EDIT,
-                labels.manual,
-                theme,
-                self.dark,
-                busy,
-                allow_tooltip,
-                cx,
-                |this, cx| this.request_manual(cx),
-            ))
+            .when(self.state.phase == Phase::Paste, |bar| {
+                bar.child(self.button(
+                    "add-manual",
+                    labels.manual,
+                    false,
+                    self.is_busy(),
+                    cx,
+                    Self::request_manual,
+                ))
+            })
     }
 
-    /// 粘贴页：粘贴区为主，全宽解析为主操作，扫码/图片作为次级入口分组。
-    fn render_paste(
-        &self,
-        _theme: Theme,
-        labels: &Labels,
-        busy: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let text_empty = self.paste.read(cx).text().trim().is_empty();
-        let parse_disabled = busy || text_empty;
-        let parse = self
-            .button(
-                "add-parse",
-                labels.parse.to_owned(),
-                true,
-                parse_disabled,
-                cx,
-                |this, cx| this.parse_paste(cx),
-            )
-            .w_full();
-        let mut scan_button =
-            |id: &'static str, label: String, on_click: fn(&mut Self, &mut Context<Self>)| {
-                div().flex_1().min_w_0().child(
-                    self.button(id, label, false, busy, cx, move |this, cx| {
-                        on_click(this, cx)
-                    })
-                    .w_full(),
-                )
-            };
-        let scan_row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(GAP))
-            .child(scan_button(
-                "add-clipboard",
-                labels.clipboard.to_owned(),
-                |this, cx| this.scan_clipboard(cx),
-            ))
-            .child(scan_button(
-                "add-image",
-                labels.image.to_owned(),
-                |this, cx| this.choose_image(cx),
-            ))
-            .child(scan_button(
-                "add-screen",
-                labels.screen.to_owned(),
-                |this, cx| this.scan_screen(cx),
-            ));
-        let scan_section = div()
+    fn card(&self, padding: f32, gap: f32) -> Div {
+        let theme = self.theme;
+        div()
             .flex_none()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .p(px(padding))
+            .gap(px(gap))
+            .rounded(px(INSET))
+            .bg(rgba(theme.card))
+            .when(theme.high_contrast(), |card| {
+                card.border_1().border_color(rgba(theme.text))
+            })
+    }
+
+    fn render_paste(&self, labels: &Labels, window: &Window, cx: &mut Context<Self>) -> Div {
+        let empty = self.paste.read(cx).text().trim().is_empty();
+        let choosing = self.image_request.pending.is_some();
+        let busy = self.is_busy();
+        let scale = self.scale;
+        let theme = self.theme;
+        let short =
+            super::controls::paste::short_viewport(window.viewport_size().height.as_f32(), scale);
+        let tight = short && scale < 1.;
+        let pad = if short { GAP } else { 16. * scale };
+        let gap = if tight {
+            4.
+        } else if short {
+            GAP
+        } else {
+            INSET * scale
+        };
+        let accent = if theme.high_contrast() {
+            theme.text
+        } else {
+            theme.accent
+        };
+        let title = |label: &'static str| {
+            div()
+                .flex_none()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(14. * scale))
+                .line_height(px(20. * scale))
+                .child(label)
+        };
+
+        let quick = self
+            .card(pad, gap)
             .child(
                 div()
+                    .flex_none()
                     .w_full()
-                    .text_size(px(HINT_SIZE))
-                    .line_height(px(16.))
-                    .text_color(rgba(panel_muted_color(self.dark)))
-                    .child(labels.scan_section),
+                    .flex()
+                    .items_center()
+                    .gap(px(INSET))
+                    .child(scan_mark(theme, if short { scale * 0.85 } else { scale }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(if short { 0. } else { 4. }))
+                            .child(title(labels.scan_section))
+                            .child(self.note(labels.scan_tip, false)),
+                    ),
             )
-            .child(scan_row);
-        let mut body = self.body_container();
-        body = body
-            .child(div().flex_none().w_full().child(self.paste.clone()))
-            .child(parse)
-            .child(scan_section)
-            .child(note(
-                labels.scan_tip.to_owned(),
-                panel_muted_color(self.dark),
-            ));
-        if let Some(status) = self.status_text(labels) {
-            body = body.child(note(status.to_owned(), panel_muted_color(self.dark)));
-        }
-        if let Some(error) = self.error {
-            body = body.child(note(error.to_owned(), error_color(self.dark)));
-        }
-        body
-    }
-
-    /// 向导页：进度、34 头像卡片（服务商/账户/来源）、失败原行号与操作按钮。
-    fn render_wizard(
-        &self,
-        theme: Theme,
-        labels: &Labels,
-        busy: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let mut body = self.body_container();
-        let Some((position, total)) = self.state.progress() else {
-            return body;
-        };
-        body = body.child(
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .flex_row()
-                .justify_center()
-                .text_size(px(12.))
-                .text_color(rgba(panel_muted_color(self.dark)))
-                .child(format!("{} / {}", position, total)),
-        );
-        if let Some(index) = self.state.current() {
-            if let Some(entry) = self.state.entries.get(index) {
-                body = body.child(self.render_entry_card(entry, theme));
-            }
-        }
-        if !self.state.failed_lines.is_empty() {
-            body = body.child(note(
-                failed_lines_text(&self.state.failed_lines, self.zh),
-                error_color(self.dark),
-            ));
-        }
-        if let Some(status) = self.status_text(labels) {
-            body = body.child(note(status.to_owned(), panel_muted_color(self.dark)));
-        }
-        if let Some(error) = self.error {
-            body = body.child(note(error.to_owned(), error_color(self.dark)));
-        }
-        let skip = self
-            .button(
-                "add-skip",
-                labels.skip.to_owned(),
-                false,
-                busy,
-                cx,
-                |this, cx| this.skip_current(cx),
-            )
-            .w_full();
-        let add = self
-            .button(
-                "add-one",
-                labels.add.to_owned(),
-                true,
-                busy,
-                cx,
-                |this, cx| this.submit_single(cx),
-            )
-            .w_full();
-        let add_all = self
-            .button(
-                "add-all",
-                labels.add_all.to_owned(),
-                false,
-                busy,
-                cx,
-                |this, cx| this.submit_all(cx),
-            )
-            .w_full();
-        body.child(
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(GAP))
-                .child(div().flex_1().min_w_0().child(skip))
-                .child(div().flex_1().min_w_0().child(add)),
-        )
-        .child(add_all)
-    }
-
-    /// 结束页：新增/跳过/重复/失败计数、失败原行号、重新粘贴与完成。
-    fn render_done(
-        &self,
-        theme: Theme,
-        labels: &Labels,
-        busy: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let counts = self.state.counts();
-        let mut body = self.body_container();
-        body = body.child(
-            div()
-                .flex_none()
-                .w_full()
-                .p(px(12.))
-                .rounded(px(CONTROL_RADIUS))
-                .when((theme.card & 0xff) != 0xff, |d| {
-                    d.border_1().border_color(rgba(separator_color(self.dark)))
-                })
-                .bg(rgba(theme.card))
-                .flex()
-                .flex_col()
-                .gap(px(GAP))
-                .child(stat_row(labels.added, counts.added, theme, self.dark))
-                .child(stat_row(labels.skipped, counts.skipped, theme, self.dark))
-                .child(stat_row(
-                    labels.duplicate,
-                    counts.duplicate,
-                    theme,
-                    self.dark,
-                ))
-                .child(stat_row(labels.failed, counts.failed, theme, self.dark)),
-        );
-        if !self.state.failed_lines.is_empty() {
-            body = body.child(note(
-                failed_lines_text(&self.state.failed_lines, self.zh),
-                error_color(self.dark),
-            ));
-        }
-        if let Some(error) = self.error {
-            body = body.child(note(error.to_owned(), error_color(self.dark)));
-        }
-        if self.state.can_repaste() {
-            body = body.child(
+            .child(
                 self.button(
-                    "add-repaste",
-                    labels.repaste.to_owned(),
-                    false,
-                    busy,
+                    "add-clipboard",
+                    labels.clipboard,
+                    empty,
+                    choosing,
                     cx,
-                    |this, cx| this.repaste(cx),
+                    |this, cx| this.start_scan(Source::Clipboard, cx),
                 )
                 .w_full(),
-            );
-        }
-        body.child(
-            self.button(
-                "add-done",
-                labels.done.to_owned(),
-                true,
-                busy,
-                cx,
-                |this, cx| this.finish(cx),
-            )
-            .w_full(),
-        )
-    }
-
-    /// 当前待处理条目的展示卡片：34 头像、服务商、账户与来源徽标，不显示密钥。
-    fn render_entry_card(&self, entry: &Entry, theme: Theme) -> Div {
-        let name = entry.token.display_name();
-        let issuer = clean_field(&entry.token.issuer);
-        let account = clean_field(&entry.token.account);
-        let issuer_text = if issuer.is_empty() {
-            "—".to_owned()
-        } else {
-            issuer
-        };
-        let account_text = if account.is_empty() {
-            "—".to_owned()
-        } else {
-            account
-        };
-        let source = clean_field(&entry.source);
-        div()
-            .flex_none()
-            .w_full()
-            .p(px(12.))
-            .rounded(px(CONTROL_RADIUS))
-            .when((theme.card & 0xff) != 0xff, |d| {
-                d.border_1().border_color(rgba(separator_color(self.dark)))
-            })
-            .bg(rgba(theme.card))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .child(avatar(&name, self.dark))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(FONT_SIZE))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgba(theme.text))
-                            .child(issuer_text),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgba(panel_muted_color(self.dark)))
-                            .child(account_text),
-                    ),
             )
             .child(
                 div()
                     .flex_none()
-                    .h(px(20.))
-                    .px(px(8.))
+                    .w_full()
+                    .flex()
+                    .gap(px(GAP))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.button(
+                                "add-image",
+                                labels.image,
+                                false,
+                                choosing,
+                                cx,
+                                Self::choose_image,
+                            )
+                            .w_full(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.button(
+                                "add-screen",
+                                labels.screen,
+                                false,
+                                choosing,
+                                cx,
+                                |this, cx| this.start_scan(Source::Screen, cx),
+                            )
+                            .w_full(),
+                        ),
+                    ),
+            );
+
+        let shortcut = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .bg(rgba(theme.input))
+            .when(theme.high_contrast(), |chip| {
+                chip.border_1().border_color(rgba(theme.text))
+            })
+            .text_size(px(11. * scale))
+            .line_height(px(16. * scale))
+            .text_color(rgba(self.hint_color()))
+            .child("Ctrl + Enter");
+        let paste = self
+            .card(pad, gap)
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
-                    .bg(rgba(theme.input))
-                    .text_size(px(HINT_SIZE))
-                    .text_color(rgba(theme.accent))
-                    .child(source),
+                    .gap(px(GAP))
+                    .child(glyph("\u{e72e}", 15. * scale).text_color(rgba(accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(title(self.text("粘贴密钥或链接", "Paste keys or links"))),
+                    )
+                    .child(shortcut),
             )
-    }
+            .when(!short, |area| {
+                area.child(self.note(
+                    self.text(
+                        "支持 Base32、验证器链接和 Google 迁移链接",
+                        "Supports Base32 keys, authenticator links and Google migration links.",
+                    ),
+                    false,
+                ))
+            })
+            .child(div().flex_none().w_full().child(self.paste.clone()));
 
-    /// 正文滚动容器：左右 12、上下留白，独立纵向滚动，底部可完整滚到按钮。
-    fn body_container(&self) -> Stateful<Div> {
+        let line = || {
+            div().h(px(1.)).flex_1().bg(rgba(if theme.high_contrast() {
+                theme.text
+            } else {
+                track_color(self.dark)
+            }))
+        };
+        // 分隔行在短窗口中高度归零，保持两个 Tab 滚动目标的索引一致。
+        let split = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(INSET))
+            .when(!short, |row| {
+                row.child(line())
+                    .child(
+                        div()
+                            .text_size(px(12. * scale))
+                            .text_color(rgba(self.hint_color()))
+                            .child(self.text("或", "or")),
+                    )
+                    .child(line())
+            });
+        let body = self
+            .body_container("add-paste")
+            .py(px(if short { 0. } else { GAP }))
+            .gap(px(if tight {
+                2.
+            } else if short {
+                4.
+            } else {
+                gap
+            }))
+            .child(quick)
+            .child(split)
+            .child(paste);
+        let mut footer = Self::footer().when(tight, |area| area.py(px(6.)));
+        if busy {
+            let message = if choosing {
+                labels.choosing
+            } else {
+                labels.scanning
+            };
+            footer = footer.child(self.note(message, false)).child(
+                self.button(
+                    "add-cancel",
+                    self.text("取消", "Cancel"),
+                    false,
+                    choosing,
+                    cx,
+                    |this, cx| {
+                        this.cancel_scan();
+                        this.focus_pending = true;
+                        cx.notify();
+                    },
+                )
+                .w_full(),
+            );
+        } else {
+            if let Some(error) = self.error {
+                footer = footer.child(self.note(error, true));
+            }
+            footer = footer.child(
+                self.button(
+                    "add-parse",
+                    labels.parse,
+                    true,
+                    empty,
+                    cx,
+                    Self::parse_paste,
+                )
+                .w_full(),
+            );
+        }
         div()
-            .id("add-body")
             .flex_1()
             .min_h_0()
             .w_full()
-            .px(px(BODY_PADDING_X))
-            .pt(px(BODY_PADDING_TOP))
-            .pb(px(BODY_PADDING_BOTTOM))
+            .flex()
+            .flex_col()
+            .child(body)
+            .child(footer)
+    }
+
+    fn body_container(&self, id: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(INSET))
+            .py(px(GAP))
             .flex()
             .flex_col()
             .gap(px(GAP))
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
     }
 
-    /// 图标按钮：禁用时使用可读的弱化文字色且不响应悬停与点击；
-    /// `allow_tooltip` 为假时不挂载 tooltip，使 GPUI 立即移除现有或待出现的提示。
-    fn icon_button(
-        id: &'static str,
-        glyph: &'static str,
-        hint: &'static str,
-        theme: Theme,
-        dark: bool,
-        disabled: bool,
-        allow_tooltip: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        let hover_bg = hover_color(dark);
-        let text = if disabled {
-            muted_color(dark)
-        } else {
-            theme.text
-        };
-        let mut button = div()
-            .id(id)
-            .occlude()
+    fn footer() -> Div {
+        div()
             .flex_none()
-            .size(px(ICON_BUTTON_SIZE))
+            .w_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(CONTROL_RADIUS))
-            .font_family(ICON_FONT)
-            .text_size(px(FONT_SIZE))
-            .text_color(rgba(text))
-            .cursor(if disabled {
-                CursorStyle::Arrow
-            } else {
-                CursorStyle::PointingHand
-            });
-        if allow_tooltip {
-            button = button
-                .tooltip(move |_window, cx| tooltip::new_view(hint, theme, dark, cx))
-                .tooltip_show_delay(tooltip::delay());
-        }
-        if disabled {
-            button
-        } else {
-            button
-                .hover(move |style| style.bg(rgba(hover_bg)))
-                .active(|style| style.opacity(0.85))
-                .on_click(cx.listener(move |this, _, _window, cx| on_click(this, cx)))
-        }
-        .child(glyph)
+            .flex_col()
+            .gap(px(GAP))
+            .p(px(INSET))
     }
 
-    /// 32 高文字按钮：主按钮用强调色，次按钮用卡片底色加描边；禁用时使用可读的中性状态色。
     fn button(
         &self,
         id: &'static str,
-        label: String,
+        label: impl Into<String>,
         primary: bool,
         disabled: bool,
         cx: &mut Context<Self>,
@@ -889,83 +946,135 @@ impl AddView {
     ) -> Stateful<Div> {
         let theme = self.theme;
         let dark = self.dark;
-        let (background, foreground, border) = if disabled {
+        let contrast = theme.high_contrast();
+        let link = matches!(
+            id,
+            "add-manual" | "add-correct" | "add-select-all" | "add-all"
+        );
+        let icon = match id {
+            "add-manual" => Some("\u{e70f}"),
+            "add-clipboard" => Some("\u{e77f}"),
+            "add-image" => Some("\u{e91b}"),
+            "add-screen" => Some("\u{e740}"),
+            "add-parse" => Some("\u{e721}"),
+            "add-selected" | "add-one" => Some("\u{e710}"),
+            "add-done" => Some("\u{e73e}"),
+            _ => None,
+        };
+        let (background, foreground, border) = if disabled && contrast {
+            (theme.input, theme.text, theme.text)
+        } else if disabled {
             (
                 disabled_bg_color(dark),
                 muted_color(dark),
                 disabled_border_color(dark),
             )
+        } else if link && !contrast {
+            (
+                if id == "add-manual" {
+                    mix(theme.panel, theme.accent, 0.08)
+                } else {
+                    0
+                },
+                theme.accent,
+                0,
+            )
         } else if primary {
             let accent = filled_accent(theme, dark);
-            (accent, 0xffff_ffff, accent)
+            (
+                accent,
+                if contrast { theme.card } else { 0xffff_ffff },
+                accent,
+            )
         } else {
-            (theme.card, theme.text, button_border_color(dark))
+            (
+                theme.card,
+                theme.text,
+                if contrast {
+                    theme.text
+                } else {
+                    button_border_color(dark)
+                },
+            )
+        };
+        // 粘贴后主操作从扫描切换到解析，保持粘贴框和插入点不跳动。
+        let height: f32 = if primary || id == "add-clipboard" {
+            36.
+        } else {
+            32.
         };
         let button = div()
             .id(id)
             .occlude()
             .flex_none()
             .min_w_0()
-            .h(px(BUTTON_HEIGHT))
-            .px(px(12.))
+            .min_h(px((height * self.scale).max(32.)))
+            .px(px(if link && id != "add-manual" { 4. } else { GAP }))
             .flex()
-            .flex_row()
             .items_center()
             .justify_center()
-            .rounded(px(BUTTON_RADIUS))
+            .gap(px(6. * self.scale))
+            .rounded(px(8.))
             .bg(rgba(background))
             .border_1()
             .border_color(rgba(border))
-            .text_size(px(FONT_SIZE))
+            .text_size(px(FONT_SIZE * self.scale))
             .font_weight(if primary && !disabled {
                 FontWeight::BOLD
             } else {
                 FontWeight::NORMAL
             })
             .text_color(rgba(foreground))
-            .child(div().min_w_0().truncate().child(label));
+            .when_some(icon, |b, symbol| b.child(glyph(symbol, 14. * self.scale)))
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_center()
+                    .child(label.into()),
+            );
         if disabled {
-            button.cursor(CursorStyle::Arrow)
-        } else if primary {
-            button
-                .cursor(CursorStyle::PointingHand)
-                .hover(|style| style.opacity(0.92))
-                .active(|style| style.opacity(0.88))
-                .on_click(cx.listener(move |this, _, _window, cx| on_click(this, cx)))
-        } else {
-            let hover = button_hover_bg(dark);
-            button
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |style| style.bg(rgba(hover)))
-                .active(|style| style.opacity(0.88))
-                .on_click(cx.listener(move |this, _, _window, cx| on_click(this, cx)))
+            return button.cursor(CursorStyle::Arrow);
         }
+        let outline = if primary { foreground } else { theme.accent };
+        button
+            .tab_index(0)
+            .focus_visible(move |style| style.border_2().border_color(rgba(outline)))
+            .cursor(CursorStyle::PointingHand)
+            .when(primary, |b| b.hover(|style| style.opacity(0.92)))
+            .when(!primary && !contrast, |b| {
+                b.hover(move |style| style.bg(rgba(button_hover_bg(dark))))
+            })
+            .active(|style| style.opacity(0.88))
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
     }
 }
 
 impl EventEmitter<AddEvent> for AddView {}
 
 impl Render for AddView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            cx.defer_in(window, |this, window, cx| this.focus_paste(window, cx));
+        }
         let labels = Labels::new(self.zh);
-        let busy = self.is_busy();
-        let header = self.render_header(theme, &labels, cx);
+        let header = self.render_header(&labels, cx);
         let body = match self.state.phase {
-            Phase::Paste => self.render_paste(theme, &labels, busy, cx),
-            Phase::Wizard => self.render_wizard(theme, &labels, busy, cx),
-            Phase::Done => self.render_done(theme, &labels, busy, cx),
+            Phase::Paste => self.render_paste(&labels, window, cx),
+            Phase::Wizard if self.detail.is_some() => self.render_detail(&labels, window, cx),
+            Phase::Wizard | Phase::Done => self.render_review(&labels, window, cx),
         };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .font_family(FONT_FAMILY)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(18.))
-            .text_color(rgba(theme.text))
-            .bg(rgba(theme.panel))
-            .rounded(px(PANEL_RADIUS))
+            .tab_group()
+            .font_family(TEXT_FONT_FAMILY)
+            .text_size(px(FONT_SIZE * self.scale))
+            .line_height(px(19. * self.scale))
+            .text_color(rgba(self.theme.text))
+            .bg(rgba(self.theme.panel))
+            .rounded(px(INSET))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key_down))
             .child(header)
@@ -1014,13 +1123,13 @@ impl Labels {
             Labels {
                 title: "添加账户",
                 back: "返回",
-                manual: "手动添加",
+                manual: "手动输入",
                 parse: "解析",
                 clipboard: "扫描剪贴板",
-                image: "选择图片…",
+                image: "选择图片",
                 screen: "全屏识别",
-                scan_section: "或从以下来源识别",
-                scan_tip: "提示：Win+Shift+S 截取二维码后，选「扫描剪贴板」",
+                scan_section: "快速识别",
+                scan_tip: "Win+Shift+S 截取二维码后扫描",
                 skip: "跳过",
                 add: "添加",
                 add_all: "全部添加",
@@ -1041,13 +1150,13 @@ impl Labels {
             Labels {
                 title: "Add Account",
                 back: "Back",
-                manual: "Add manually",
+                manual: "Manual entry",
                 parse: "Parse",
-                clipboard: "Clipboard",
-                image: "Image…",
-                screen: "Screen",
-                scan_section: "Or scan from",
-                scan_tip: "Tip: Win+Shift+S to snip a QR, then scan clipboard",
+                clipboard: "Scan clipboard",
+                image: "Choose image",
+                screen: "Scan screen",
+                scan_section: "Quick scan",
+                scan_tip: "Snip a QR code with Win+Shift+S",
                 skip: "Skip",
                 add: "Add",
                 add_all: "Add All",
@@ -1105,6 +1214,15 @@ enum Phase {
 struct Entry {
     token: Token,
     source: String,
+    checked: bool,
+    duplicate_of: Option<usize>,
+    in_vault: bool,
+}
+
+/// 同一轮写入中，回执按提交顺序返回；取消勾选的项目仅在提交成功后记为跳过。
+struct Submission {
+    indices: Vec<usize>,
+    finish_selection: bool,
 }
 
 /// 提交结果对向导的处理结论。
@@ -1142,7 +1260,7 @@ struct AddState {
     /// 进入向导时的待处理总数，作为进度分母。
     wizard_total: usize,
     /// 提交中：本次提交的 entries 下标，按提交列表顺序排列。
-    submitting: Option<Vec<usize>>,
+    submitting: Option<Submission>,
 }
 
 impl AddState {
@@ -1185,6 +1303,9 @@ impl AddState {
             self.entries.push(Entry {
                 token: parsed.token,
                 source: parsed.source,
+                checked: !duplicate,
+                duplicate_of: parsed.duplicate_of,
+                in_vault: vault_duplicate,
             });
             if duplicate {
                 self.duplicates.push(index);
@@ -1214,36 +1335,82 @@ impl AddState {
         Some((decided + 1, self.wizard_total))
     }
 
-    /// 单加：只取当前待处理项并进入提交态。
-    fn begin_single(&mut self) -> Option<Vec<Token>> {
-        self.begin_submit(true)
+    fn editable(&self, index: usize) -> bool {
+        self.phase == Phase::Wizard
+            && !self.is_submitting()
+            && self.pending.binary_search(&index).is_ok()
     }
 
-    /// 全部添加：只取全部待处理项并进入提交态。
+    fn checked_count(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|&&i| self.entries[i].checked)
+            .count()
+    }
+
+    fn toggle(&mut self, index: usize) {
+        if self.editable(index) {
+            self.entries[index].checked = !self.entries[index].checked;
+        }
+    }
+
+    fn select_all(&mut self) {
+        if self.is_submitting() {
+            return;
+        }
+        let check = self.checked_count() < self.pending.len();
+        for &index in &self.pending {
+            self.entries[index].checked = check;
+        }
+    }
+
+    /// 单加仅提交当前核对的原始行，允许从任意尚未处理的行开始。
+    fn begin_single(&mut self, index: usize) -> Option<Vec<Token>> {
+        self.begin_submit(Some(index))
+    }
+
+    /// 多项提交只包含待处理项中明确勾选的账户。
     fn begin_all(&mut self) -> Option<Vec<Token>> {
-        self.begin_submit(false)
+        self.begin_submit(None)
     }
 
-    fn begin_submit(&mut self, single: bool) -> Option<Vec<Token>> {
+    fn begin_submit(&mut self, single: Option<usize>) -> Option<Vec<Token>> {
         if self.is_submitting() || self.phase != Phase::Wizard || self.pending.is_empty() {
             return None;
         }
-        let indices: Vec<usize> = if single {
-            vec![self.pending[0]]
+        let indices: Vec<usize> = if let Some(index) = single {
+            if !self.editable(index) {
+                return None;
+            }
+            vec![index]
         } else {
-            self.pending.clone()
+            self.pending
+                .iter()
+                .copied()
+                .filter(|&i| self.entries[i].checked)
+                .collect()
         };
+        if indices.is_empty() {
+            return None;
+        }
         let tokens = indices
             .iter()
             .map(|&index| self.entries[index].token.clone())
             .collect();
-        self.submitting = Some(indices);
+        self.submitting = Some(Submission {
+            indices,
+            finish_selection: single.is_none(),
+        });
         Some(tokens)
     }
 
     /// 应用批量结果：BatchStats 索引相对本次提交列表，映射回 entries 原始下标。
     fn apply_batch_result(&mut self, result: Result<BatchStats, String>) -> BatchOutcome {
-        let Some(indices) = self.submitting.take() else {
+        let Some(Submission {
+            indices,
+            finish_selection,
+        }) = self.submitting.take()
+        else {
             return BatchOutcome::Ignored;
         };
         let stats = match result {
@@ -1262,12 +1429,24 @@ impl AddState {
                 if let Some(&entry) = indices.get(index) {
                     if !decided[entry] {
                         decided[entry] = true;
+                        self.entries[entry].checked = false;
                         target.push(entry);
                     }
                 }
             }
         }
         self.pending.retain(|&index| !decided[index]);
+        // 对缺少回执的项目保持待处理状态，不计为成功或跳过。
+        if finish_selection {
+            self.pending.retain(|&index| {
+                if self.entries[index].checked {
+                    true
+                } else {
+                    self.skipped.push(index);
+                    false
+                }
+            });
+        }
         if self.pending.is_empty() {
             self.phase = Phase::Done;
         }
@@ -1275,18 +1454,30 @@ impl AddState {
     }
 
     /// 跳过当前待处理项；提交期间拒绝。
-    fn skip_current(&mut self) -> bool {
-        if self.is_submitting() || self.phase != Phase::Wizard {
+    fn skip(&mut self, index: usize) -> bool {
+        if !self.editable(index) {
             return false;
         }
-        if self.pending.is_empty() {
-            return false;
-        }
-        self.skipped.push(self.pending.remove(0));
+        self.entries[index].checked = false;
+        self.pending.retain(|&i| i != index);
+        self.skipped.push(index);
         if self.pending.is_empty() {
             self.phase = Phase::Done;
         }
         true
+    }
+
+    fn retry_failed(&mut self) {
+        if self.phase != Phase::Done || self.failed.is_empty() {
+            return;
+        }
+        self.pending = std::mem::take(&mut self.failed);
+        self.pending.sort_unstable();
+        for &index in &self.pending {
+            self.entries[index].checked = true;
+        }
+        self.wizard_total = self.pending.len();
+        self.phase = Phase::Wizard;
     }
 
     /// 全重复或全坏行（没有任何新增或跳过）时允许重新粘贴。
@@ -1354,91 +1545,6 @@ impl ScanTracker {
     }
 }
 
-/// 图标按钮悬停底色。
-fn hover_color(dark: bool) -> u32 {
-    if dark {
-        0xffffff14
-    } else {
-        0x0000000d
-    }
-}
-
-/// 错误文字颜色。
-fn error_color(dark: bool) -> u32 {
-    if dark {
-        ERROR_DARK
-    } else {
-        ERROR_LIGHT
-    }
-}
-
-/// 固定字号行内说明文本，不参与纵向压缩。
-fn note(text: String, color: u32) -> Div {
-    div()
-        .flex_none()
-        .w_full()
-        .whitespace_normal()
-        .text_size(px(HINT_SIZE))
-        .line_height(px(16.))
-        .text_color(rgba(color))
-        .child(text)
-}
-
-/// 结束页统计行：左侧标签，右侧计数。
-fn stat_row(label: &'static str, count: usize, theme: Theme, dark: bool) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(FONT_SIZE))
-                .text_color(rgba(panel_muted_color(dark)))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(FONT_SIZE))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgba(theme.text))
-                .child(count.to_string()),
-        )
-}
-
-/// 34 头像：首字母 + 由显示名生成的双色渐变，与账户行一致。
-fn avatar(name: &str, dark: bool) -> Div {
-    let initial = name
-        .chars()
-        .next()
-        .map(|ch| ch.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "?".to_owned());
-    let (hue_a, hue_b) = avatar_hues(name);
-    let (sat_a, sat_b, light_a, light_b) = if dark {
-        (0.70, 0.63, 0.80, 0.65)
-    } else {
-        (0.60, 0.54, 0.70, 0.55)
-    };
-    let background = linear_gradient(
-        135.,
-        linear_color_stop(hsla(hue_a as f32 / 360., sat_a, light_a, 1.), 0.0),
-        linear_color_stop(hsla(hue_b as f32 / 360., sat_b, light_b, 1.), 1.0),
-    );
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(AVATAR_SIZE))
-        .rounded(px(CONTROL_RADIUS))
-        .bg(background)
-        .text_color(rgba(0xffff_ffff))
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(14.))
-        .child(initial)
-}
-
 /// 清理展示字段中的换行并去除首尾空白；不改变原始 Token。
 fn clean_field(value: &str) -> String {
     value.replace(['\n', '\r'], "").trim().to_owned()
@@ -1469,22 +1575,24 @@ fn scan_error_text(code: &str, zh: bool) -> &'static str {
         ("text_too_large", false) => "Pasted text exceeds the 1 MiB limit",
         ("too_many_lines", true) => "粘贴内容超过 4096 行上限",
         ("too_many_lines", false) => "Pasted text exceeds the 4096-line limit",
+        ("too_many_accounts", true) => "一次最多识别 4096 个账户，请分批粘贴",
+        ("too_many_accounts", false) => "Split the input into batches of up to 4096 accounts",
         ("clipboard_unavailable", true) => "无法读取剪贴板",
         ("clipboard_unavailable", false) => "Clipboard is unavailable",
         ("clipboard_empty", true) => "剪贴板中没有可识别的内容",
         ("clipboard_empty", false) => "Clipboard has no content to scan",
-        ("file_read_failed", true) => "无法读取图片文件",
-        ("file_read_failed", false) => "Could not read the image file",
+        ("file_read_failed", true) => "读取失败，请重新选择图片",
+        ("file_read_failed", false) => "Read failed. Choose another image",
         ("file_too_large", true) => "图片文件超过 32 MiB 上限",
         ("file_too_large", false) => "Image file exceeds the 32 MiB limit",
         ("image_format_unsupported", true) => "不支持的图片格式",
         ("image_format_unsupported", false) => "Unsupported image format",
-        ("image_decode_failed", true) => "图片解码失败",
-        ("image_decode_failed", false) => "Could not decode the image",
+        ("image_decode_failed", true) => "图片解码失败，请重新选择图片",
+        ("image_decode_failed", false) => "Decoding failed. Choose another image",
         ("image_too_large", true) => "图片尺寸超过上限",
         ("image_too_large", false) => "Image dimensions exceed the limit",
-        ("qr_not_found", true) => "未识别到二维码",
-        ("qr_not_found", false) => "No QR code detected",
+        ("qr_not_found", true) => "未识别到二维码，请截取完整二维码后重试",
+        ("qr_not_found", false) => "No QR code detected. Capture the entire code and try again",
         ("screen_unavailable", true) => "无法捕获屏幕",
         ("screen_unavailable", false) => "Screen capture is unavailable",
         (_, true) => "识别失败，请重试",
@@ -1543,13 +1651,13 @@ mod tests {
         assert_eq!(zh.parse, "解析");
         assert_eq!(en.parse, "Parse");
         assert_eq!(zh.clipboard, "扫描剪贴板");
-        assert_eq!(en.clipboard, "Clipboard");
-        assert_eq!(zh.image, "选择图片…");
-        assert_eq!(en.image, "Image…");
+        assert_eq!(en.clipboard, "Scan clipboard");
+        assert_eq!(zh.image, "选择图片");
+        assert_eq!(en.image, "Choose image");
         assert_eq!(zh.screen, "全屏识别");
-        assert_eq!(en.screen, "Screen");
-        assert_eq!(zh.scan_section, "或从以下来源识别");
-        assert_eq!(en.scan_section, "Or scan from");
+        assert_eq!(en.screen, "Scan screen");
+        assert_eq!(zh.scan_section, "快速识别");
+        assert_eq!(en.scan_section, "Quick scan");
         assert_ne!(zh.scan_section, en.scan_section);
         assert_eq!(zh.skip, "跳过");
         assert_eq!(en.skip, "Skip");
@@ -1563,14 +1671,8 @@ mod tests {
         assert_eq!(en.repaste, "Paste Again");
         assert_eq!(zh.nothing_valid, "未识别到有效内容");
         assert_eq!(en.nothing_valid, "No valid content recognized");
-        assert_eq!(
-            zh.scan_tip,
-            "提示：Win+Shift+S 截取二维码后，选「扫描剪贴板」"
-        );
-        assert_eq!(
-            en.scan_tip,
-            "Tip: Win+Shift+S to snip a QR, then scan clipboard"
-        );
+        assert_eq!(zh.scan_tip, "Win+Shift+S 截取二维码后扫描");
+        assert_eq!(en.scan_tip, "Snip a QR code with Win+Shift+S");
     }
 
     #[test]
@@ -1583,7 +1685,7 @@ mod tests {
             assert!(primary >= 4.5, "dark={dark} primary={primary}");
             let secondary = contrast_ratio(theme.card | 0xff, theme.text);
             assert!(secondary >= 4.5, "dark={dark} secondary={secondary}");
-            let error = contrast_ratio(theme.panel | 0xff, error_color(dark));
+            let error = contrast_ratio(theme.panel | 0xff, danger_color(dark));
             assert!(error >= 4.5, "dark={dark} error={error}");
         }
     }
@@ -1593,6 +1695,7 @@ mod tests {
         let codes = [
             "text_too_large",
             "too_many_lines",
+            "too_many_accounts",
             "clipboard_unavailable",
             "clipboard_empty",
             "file_read_failed",
@@ -1610,10 +1713,13 @@ mod tests {
                 "{code} 应有中英文两种固定提示"
             );
         }
-        assert_eq!(scan_error_text("qr_not_found", true), "未识别到二维码");
+        assert_eq!(
+            scan_error_text("qr_not_found", true),
+            "未识别到二维码，请截取完整二维码后重试"
+        );
         assert_eq!(
             scan_error_text("qr_not_found", false),
-            "No QR code detected"
+            "No QR code detected. Capture the entire code and try again"
         );
         assert_eq!(scan_error_text("unknown", true), "识别失败，请重试");
         assert_eq!(
@@ -1625,6 +1731,134 @@ mod tests {
             scan_error_text("otpauth://totp/A:a?secret=JBSWY3DP", true),
             "识别失败，请重试"
         );
+    }
+
+    #[test]
+    fn duplicate_or_invalid_input_has_no_submittable_rows_even_after_select_all() {
+        let mut vault = Vault::new();
+        let secret = keyden_core::base32::encode(b"existing-account");
+        vault
+            .add_token(Token::new("Issuer", "existing", "", &secret))
+            .unwrap();
+        let mut state = AddState::new();
+        for (text, bad, duplicates) in [
+            (format!("{secret}\n{secret}"), vec![], 2),
+            ("not valid!\n\notpauth://bad".into(), vec![1, 3], 0),
+            (format!("{secret}\ninvalid!"), vec![2], 1),
+        ] {
+            let result = scan::scan(Source::Text(text), &vault, &AtomicBool::new(false)).unwrap();
+            state.apply_scan_result(result);
+            assert_eq!(state.phase, Phase::Done);
+            assert_eq!(state.failed_lines, bad);
+            assert_eq!(state.duplicates.len(), duplicates);
+            assert!(state.can_repaste());
+            state.retry_failed();
+            state.select_all();
+            state.toggle(0);
+            assert_eq!(state.checked_count(), 0);
+            assert!(!state.skip(0));
+            assert!(state.begin_single(0).is_none());
+            assert!(state.begin_all().is_none());
+            assert!(state.entries.iter().all(|entry| !entry.checked));
+        }
+    }
+
+    #[test]
+    fn selected_submission_retains_original_indices_through_save_failure_and_retry() {
+        let mut state = AddState::new();
+        state.apply_scan_result(scan_result(
+            (0..6)
+                .map(|i: usize| {
+                    parsed(
+                        "Fixture",
+                        &i.to_string(),
+                        &keyden_core::base32::encode(&i.to_le_bytes()),
+                        "migration",
+                        (i == 1).then_some(0),
+                    )
+                })
+                .collect(),
+            vec![7],
+            vec![false, false, true, false, false, false],
+        ));
+        assert_eq!(state.checked_count(), 4);
+        state.toggle(1);
+        state.toggle(2);
+        assert!(!state.entries[1].checked && !state.entries[2].checked);
+        assert_eq!(state.entries[1].duplicate_of, Some(0));
+        assert!(state.entries[2].in_vault);
+        state.select_all();
+        assert_eq!(state.checked_count(), 0);
+        assert!(state.begin_all().is_none());
+        state.select_all();
+        state.toggle(3);
+        state.entries[5].token.label = "Work".to_owned();
+        let first = state.begin_all().unwrap();
+        assert_eq!(
+            first.iter().map(|t| t.account.as_str()).collect::<Vec<_>>(),
+            ["0", "4", "5"]
+        );
+        state.toggle(5);
+        state.select_all();
+        assert!(!state.skip(4));
+        assert_eq!(
+            state.apply_batch_result(Err("save failed".into())),
+            BatchOutcome::Failed
+        );
+        assert_eq!(state.checked_count(), 3);
+        assert!(state.skipped.is_empty());
+        let retry = state.begin_all().unwrap();
+        assert!(retry == first);
+        state.apply_batch_result(Ok(stats(vec![1], vec![0], vec![2])));
+        assert_eq!(state.phase, Phase::Done);
+        assert_eq!(state.added, [4]);
+        assert_eq!(state.duplicates, [1, 2, 0]);
+        assert_eq!(state.skipped, [3]);
+        assert_eq!(state.failed, [5]);
+        state.retry_failed();
+        assert_eq!(state.pending, [5]);
+        let retry = state.begin_all().unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].label, "Work");
+        state.apply_batch_result(Ok(stats(vec![0], vec![], vec![])));
+        assert_eq!(state.added, [4, 5]);
+        assert_eq!(state.failed_lines, [7]);
+        assert_eq!(state.counts().failed, 1);
+    }
+
+    #[test]
+    fn direct_row_edit_and_skip_do_not_retarget_first_pending() {
+        let mut state = AddState::new();
+        state.apply_scan_result(scan_result(
+            vec![
+                parsed("A", "first", "JBSWY3DP", "secret", None),
+                parsed("B", "second", "MFRGGZDF", "otpauth", None),
+                parsed("C", "third", "NBSWY3DP", "migration", None),
+            ],
+            vec![],
+            vec![false; 3],
+        ));
+        assert_eq!(state.begin_single(2).unwrap()[0].account, "third");
+        state.apply_batch_result(Ok(stats(vec![0], vec![], vec![])));
+        assert!(state.skip(1));
+        assert_eq!(state.added, [2]);
+        assert_eq!(state.skipped, [1]);
+        assert!(!state.skip(1));
+        assert!(state.begin_single(2).is_none());
+        assert_eq!(state.begin_all().unwrap()[0].account, "first");
+    }
+
+    #[test]
+    fn receipt_ids_ignore_cancelled_superseded_and_repeated_callbacks() {
+        let mut request = Request::default();
+        let cancelled = request.issue();
+        request.pending = None;
+        assert!(!request.accept(cancelled));
+        let old = request.issue();
+        let current = request.issue();
+        assert!(!request.accept(old));
+        assert!(request.accept(current));
+        assert!(!request.accept(current));
     }
 
     #[test]
@@ -1644,14 +1878,14 @@ mod tests {
         assert_eq!(state.progress(), Some((1, 3)));
 
         // 单加只发当前待处理项，并进入提交态。
-        let single = state.begin_single().expect("应可单加");
+        let single = state.begin_single(0).expect("应可单加");
         assert_eq!(single.len(), 1);
         assert!(single[0].secret == "JBSWY3DP");
         assert!(state.is_submitting());
         // 提交期间禁止重复提交、跳过与再取待处理项。
-        assert!(state.begin_single().is_none());
+        assert!(state.begin_single(0).is_none());
         assert!(state.begin_all().is_none());
-        assert!(!state.skip_current());
+        assert!(!state.skip(0));
 
         assert_eq!(
             state.apply_batch_result(Ok(stats(vec![0], vec![], vec![]))),
@@ -1761,7 +1995,7 @@ mod tests {
             "2 line(s) could not be parsed: line 3, 7"
         );
         // 跳过唯一待处理项后进入结束页，失败计数包含坏行。
-        assert!(state.skip_current());
+        assert!(state.skip(0));
         assert_eq!(state.phase, Phase::Done);
         assert_eq!(
             state.counts(),
@@ -1921,7 +2155,7 @@ mod tests {
             vec![],
             vec![false, false, false],
         ));
-        assert!(state.skip_current());
+        assert!(state.skip(0));
         assert_eq!(state.skipped, vec![0]);
         assert_eq!(state.pending, vec![1, 2]);
         assert_eq!(state.progress(), Some((2, 3)));
@@ -2019,7 +2253,7 @@ mod tests {
             vec![4],
             vec![false, false],
         ));
-        assert!(state.skip_current());
+        assert!(state.skip(0));
         state.reset();
         assert_eq!(state.phase, Phase::Paste);
         assert!(state.entries.is_empty());
@@ -2039,8 +2273,8 @@ mod tests {
         let en = Labels::new(false);
         assert_eq!(zh.back, "返回");
         assert_eq!(en.back, "Back");
-        assert_eq!(zh.manual, "手动添加");
-        assert_eq!(en.manual, "Add manually");
+        assert_eq!(zh.manual, "手动输入");
+        assert_eq!(en.manual, "Manual entry");
         assert_ne!(zh.back, zh.manual);
         assert_ne!(zh.back, en.back);
         assert_ne!(zh.manual, en.manual);
@@ -2050,7 +2284,7 @@ mod tests {
     fn manual_editor_suppresses_header_tooltips_until_focus_returns() {
         let gate = TooltipGate::default();
         assert!(gate.allowed(), "初始应允许 500 ms 悬停提示");
-        // 点击铅笔打开 New Account：立即进入抑制态并触发一次重绘以撤销现有/待出现提示。
+        // 打开 New Account 后立即撤销现有/待出现提示。
         assert!(gate.suppress());
         assert!(!gate.allowed(), "编辑器存在期间不得挂载提示");
         assert!(!gate.suppress(), "重复抑制无需再次通知");

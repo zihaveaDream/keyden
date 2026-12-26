@@ -1,24 +1,39 @@
 //! 账户行纯绘制：头像、验证码、次行身份、最右细环倒计时与 1 秒对勾反馈。
 //! 外部负责元素 ID、整行点击与拖拽等交互；本模块不访问数据、不产生业务副作用。
 
+mod avatar;
+mod metrics;
+
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, point, px, rgba, AnyElement, Background,
-    FontWeight, LineCap, LineJoin, MouseButton, Path, PathBuilder, PathStyle, StrokeOptions,
+    anchored, canvas, deferred, div, point, px, rgba, AnyElement, FontWeight, LineCap, LineJoin,
+    MouseButton, Path, PathBuilder, PathStyle, StrokeOptions,
 };
 
 use super::overlays;
-use super::theme::{avatar_hues, mix, with_alpha, Theme};
+use super::theme::{
+    self, avatar_hues, mix, with_alpha, Theme, ICON_FONT_FAMILY as FONT_ICON,
+    TEXT_FONT_FAMILY as FONT_REGULAR, TOOLTIP_DELAY_MS,
+};
 use crate::services::codes::grouped;
+pub use avatar::avatar;
+use avatar::VectorCache;
+pub use metrics::{row_height, Presentation};
+use metrics::{MeasuredRow, Ring};
 
 /// 账户行展示数据。
 pub struct Row {
-    /// 头像首字母来源与身份标题。
-    pub title: String,
-    /// 次行文案；服务商分组内已去除重复服务商标题。
-    pub secondary: String,
+    /// 快照与分组决定的只读身份，内部缓存最近一次测量结果。
+    pub identity: Rc<Presentation>,
+    pub compact: bool,
+    pub selected: bool,
+    pub highlighted: bool,
+    pub show_identity: bool,
+    pub detail_above: bool,
+    pub width: f32,
     pub code: Option<String>,
     pub remaining: i32,
     pub period: i32,
@@ -39,110 +54,12 @@ pub struct RowEdges {
     pub last: bool,
 }
 
-/// 所有可见文字统一使用 Microsoft YaHei；仅图标字体与矢量路径例外。
-const FONT_REGULAR: &str = "Microsoft YaHei";
-/// 图标字体族。
-const FONT_ICON: &str = "Segoe MDL2 Assets";
-/// 置顶图标字形。
 const PIN_GLYPH: &str = "\u{e718}";
-/// 工具提示显示延迟（毫秒）。
-const TOOLTIP_DELAY_MS: u64 = 500;
-
-/// 100% 字号下账户行高度。
-const ROW_HEIGHT: f32 = 68.;
-/// 行水平内边距。
-const ROW_PADDING_X: f32 = 12.;
-/// 行垂直内边距。
-const ROW_PADDING_Y: f32 = 12.;
-/// 连续组圆角。
-const GROUP_RADIUS: f32 = 14.;
-/// 头像、信息列与右侧列之间的间距。
-const ROW_GAP: f32 = 12.;
-/// 头像边长。
-const AVATAR_SIZE: f32 = 36.;
-/// 头像圆角。
-const AVATAR_RADIUS: f32 = 10.;
-/// 头像首字母字号。
-const AVATAR_TEXT_SIZE: f32 = 15.;
-/// 验证码字号（行内主角）。
-const CODE_SIZE: f32 = 20.;
-/// 验证码行高。
-const CODE_LINE_HEIGHT: f32 = 26.;
-/// 信息列次行字号。
-const SECONDARY_SIZE: f32 = 12.;
-/// 信息列次行行高。
-const SECONDARY_LINE_HEIGHT: f32 = 16.;
-/// 验证码与次行之间的间距。
-const INFO_GAP: f32 = 2.;
-/// 置顶图标字号。
+const GROUP_RADIUS: f32 = 12.;
 const PIN_SIZE: f32 = 10.;
-/// 置顶图标行高。
 const PIN_LINE_HEIGHT: f32 = 14.;
-/// 右侧固定列宽，对勾/圆环切换时保持不变。
-const RING_COLUMN: f32 = 40.;
-/// 圆环直径。
-const RING_SIZE: f32 = 38.;
-/// 圆环线宽。
-const RING_STROKE: f32 = 2.2;
-/// 圆环数字相对基础字号的比例。
-const RING_TEXT_RATIO: f32 = 0.96;
-/// 圆环数字最小字号。
-const RING_FONT_MIN: f32 = 8.5;
-/// 圆环数字最大字号。
-const RING_FONT_MAX: f32 = 17.;
-/// 圆环内文字在直径去掉双侧描边后的总留白（100% 字号逻辑像素，随行缩放）。
-const RING_TEXT_PADDING: f32 = 8.;
-/// Microsoft YaHei 数字/单位文字墨迹的半高比例（实测约 0.39em，取 0.40 保守考虑圆弧）。
-const RING_TEXT_HALF_HEIGHT_RATIO: f32 = 0.40;
-
-/// 实际字体测量得到的 Microsoft YaHei 字宽比例（40px 实测 / 40）。
-const YAHENG_DIGIT_RATIO: f32 = 0.5864;
-const YAHENG_SPACE_RATIO: f32 = 0.296;
-const YAHENG_DOT_RATIO: f32 = 0.2407;
-const YAHENG_M_RATIO: f32 = 0.937;
-const YAHENG_H_RATIO: f32 = 0.6157;
-const YAHENG_D_RATIO: f32 = 0.6396;
-const YAHENG_S_RATIO: f32 = 0.4629;
-const YAHENG_Y_RATIO: f32 = 0.5293;
-const YAHENG_DASH_RATIO: f32 = 1.0801;
-const YAHENG_FALLBACK_RATIO: f32 = 0.6;
-
-/// 浅色账户次行文字。
-const ACCOUNT_LIGHT: u32 = 0x5c5e70ff;
-/// 深色账户次行文字。
-const ACCOUNT_DARK: u32 = 0xb9bbd0ff;
-/// 浅色次要文字。
-const MUTED_LIGHT: u32 = 0x5c5e70ff;
-/// 深色次要文字。
-const MUTED_DARK: u32 = 0xa8aabdff;
-/// 深色正常倒计时使用更亮的强调色。
-const TIMER_NORMAL_DARK: u32 = 0xa4a2ffff;
-/// 浅色警告色。
-const WARNING_LIGHT: u32 = 0x955500ff;
-/// 深色警告色。
-const WARNING_DARK: u32 = 0xffc46aff;
-/// 浅色临期色。
-const CRITICAL_LIGHT: u32 = 0xb42318ff;
-/// 深色临期色。
-const CRITICAL_DARK: u32 = 0xff908cff;
-/// 浅色圆环轨道色。
-const TRACK_LIGHT: u32 = 0xe5e7f0ff;
-/// 深色圆环轨道色。
-const TRACK_DARK: u32 = 0x343648ff;
-/// 浅色复制成功色。
-const COPIED_LIGHT: u32 = 0x137a42ff;
-/// 深色复制成功色。
-const COPIED_DARK: u32 = 0x55dd94ff;
-/// 分隔线浅色。
-const DIVIDER_LIGHT: u32 = 0xe8eaf2ff;
-/// 分隔线深色。
-const DIVIDER_DARK: u32 = 0x35374aff;
-
-/// 悬停淡入淡出时长（毫秒）。
-const FADE_DURATION_MS: u32 = 120;
-/// 按下与松开时长（毫秒）。
-const PRESS_DURATION_MS: u32 = 80;
-
+const FADE_DURATION_MS: u32 = 90;
+const PRESS_DURATION_MS: u32 = 50;
 /// 倒计时状态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TimerUrgency {
@@ -197,9 +114,9 @@ fn compact_duration(seconds: i32) -> String {
         return seconds.to_string();
     }
     let hours = f64::from(seconds) / 3600.;
-    if hours < 10. {
+    if (hours * 10.).round() < 100. {
         format!("{hours:.1}h")
-    } else if hours < 1000. {
+    } else if hours.round() < 1000. {
         format!("{hours:.0}h")
     } else {
         let days = (f64::from(seconds) / 86400.).round();
@@ -258,93 +175,6 @@ fn countdown_progress(remaining: i32, period: i32) -> f32 {
     }
 }
 
-/// 按实际字体字宽估算文本宽度（逻辑像素）。
-fn estimated_text_width(text: &str, font_size: f32) -> f32 {
-    let em: f32 = text
-        .chars()
-        .map(|character| match character {
-            '0'..='9' => YAHENG_DIGIT_RATIO,
-            ' ' => YAHENG_SPACE_RATIO,
-            '.' => YAHENG_DOT_RATIO,
-            'm' => YAHENG_M_RATIO,
-            'h' => YAHENG_H_RATIO,
-            'd' => YAHENG_D_RATIO,
-            's' => YAHENG_S_RATIO,
-            'y' => YAHENG_Y_RATIO,
-            '—' => YAHENG_DASH_RATIO,
-            _ => YAHENG_FALLBACK_RATIO,
-        })
-        .sum();
-    em * font_size
-}
-
-/// 圆环中心处去掉双侧描边后的可用宽度（再减去总内留白）。
-#[cfg(test)]
-fn ring_center_width_limit(base_size: f32) -> f32 {
-    let scale = row_scale(base_size);
-    (RING_SIZE - 2. * RING_STROKE - RING_TEXT_PADDING) * scale
-}
-
-/// 指定字号下圆环内侧的可用文字宽度：以文字墨迹半高处圆弧弦宽计算，
-/// 确保缩放后四位数字与长周期标签不会贴近描边。
-fn ring_text_width_limit(base_size: f32, font_size: f32) -> f32 {
-    let scale = row_scale(base_size);
-    let inner_radius = ((RING_SIZE - 2. * RING_STROKE) * 0.5 * scale).max(0.);
-    let half_height = font_size * RING_TEXT_HALF_HEIGHT_RATIO;
-    let squared = inner_radius * inner_radius - half_height * half_height;
-    let chord = if squared > 0. {
-        2. * squared.sqrt()
-    } else {
-        0.
-    };
-    (chord - RING_TEXT_PADDING * scale).max(0.)
-}
-
-/// 圆环字号：随基础字号缩放；1–3 位与可容纳的单位标签保持正常字号，
-/// 四位数字与超长标签按实际字体宽度和圆弧弦宽逐步压缩，最低保留可读字宽。
-fn ring_font_size(base_size: f32, label: &str) -> f32 {
-    let base = (base_size * RING_TEXT_RATIO).clamp(RING_FONT_MIN, RING_FONT_MAX);
-    let fits = |font: f32| {
-        estimated_text_width(label, font) <= ring_text_width_limit(base_size, font) + 1e-4
-    };
-    if fits(base) {
-        return base;
-    }
-    if !fits(RING_FONT_MIN) {
-        return RING_FONT_MIN;
-    }
-    // 字号增大时文字变宽且弧内弦宽变窄，单调二分求最大可容纳字号。
-    let mut low = RING_FONT_MIN;
-    let mut high = base;
-    for _ in 0..16 {
-        let middle = (low + high) * 0.5;
-        if fits(middle) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    low
-}
-
-/// 行高度：所有状态保持同一高度，保证连续组与虚拟列表测量稳定。
-fn row_height(base_size: f32) -> f32 {
-    let scale = row_scale(base_size);
-    (main_content_height(base_size, true) + 2. * ROW_PADDING_Y * scale).max(ROW_HEIGHT * scale)
-}
-
-/// 信息列内容高度（不含行内边距）。
-fn main_content_height(base_size: f32, has_secondary: bool) -> f32 {
-    let scale = row_scale(base_size);
-    let content = CODE_LINE_HEIGHT
-        + if has_secondary {
-            INFO_GAP + SECONDARY_LINE_HEIGHT
-        } else {
-            0.
-        };
-    content * scale
-}
-
 /// 连续组四角圆角：仅首行上圆角、末行下圆角，单行四角。
 fn corner_radii(edges: RowEdges, radius: f32) -> (f32, f32, f32, f32) {
     let top = if edges.first { radius } else { 0. };
@@ -373,99 +203,61 @@ fn timer_colors(
             fill: if period > 0 { theme.text } else { 0x00000000 },
         };
     }
-    let track = if dark { TRACK_DARK } else { TRACK_LIGHT };
-    match urgency {
-        TimerUrgency::Idle => TimerColors {
-            text: if dark { MUTED_DARK } else { MUTED_LIGHT },
-            track,
-            fill: 0x00000000,
-        },
-        TimerUrgency::Normal => {
-            let color = if dark {
-                TIMER_NORMAL_DARK
-            } else {
-                theme.accent
-            };
-            TimerColors {
-                text: color,
-                track,
-                fill: color,
-            }
-        }
-        TimerUrgency::Warning => {
-            let color = if dark { WARNING_DARK } else { WARNING_LIGHT };
-            TimerColors {
-                text: color,
-                track,
-                fill: color,
-            }
-        }
-        TimerUrgency::Critical => {
-            let color = if dark { CRITICAL_DARK } else { CRITICAL_LIGHT };
-            TimerColors {
-                text: color,
-                track,
-                fill: color,
-            }
-        }
+    let text = match urgency {
+        TimerUrgency::Idle => theme::muted_color(dark),
+        TimerUrgency::Normal => theme::source_color(dark),
+        TimerUrgency::Warning => theme::warning_color(dark),
+        TimerUrgency::Critical => theme::danger_color(dark),
+    };
+    TimerColors {
+        text,
+        track: theme::track_color(dark),
+        fill: if period > 0 { text } else { 0 },
     }
 }
 
-/// 置顶图标颜色：高对比度跟随文字色，深色使用更亮的强调色。
 fn pin_color(theme: Theme, dark: bool, high_contrast: bool) -> u32 {
     if high_contrast {
         theme.text
-    } else if dark {
-        TIMER_NORMAL_DARK
     } else {
-        theme.accent
+        theme::source_color(dark)
     }
 }
 
-/// 复制成功对勾颜色：高对比度使用系统文字色。
 fn copied_check_color(theme: Theme, dark: bool, high_contrast: bool) -> u32 {
     if high_contrast {
         theme.text
-    } else if dark {
-        COPIED_DARK
     } else {
-        COPIED_LIGHT
+        theme::success_color(dark)
     }
 }
 
-/// 悬停与按下混合后的行底色，保留主题卡片原有的透明通道。
+/// 悬停与按下仅改变底色，键盘选择另绘制固定的内侧强调线。
 fn row_surface_color(theme: Theme, dark: bool, high_contrast: bool, surface: RowSurface) -> u32 {
     let hover = blend_strength(surface.hover);
     let press = blend_strength(surface.press);
     let target = if high_contrast {
         theme.text
-    } else if dark {
-        theme.accent
     } else {
         theme.accent
     };
-    let (hover_weight, press_weight) = if high_contrast {
-        (0.15, 0.15)
+    let weight = if high_contrast {
+        0.10
     } else if dark {
-        (0.16, 0.12)
+        0.12
     } else {
-        (0.10, 0.08)
+        0.08
     };
-    let hovered = mix(theme.card, target, hover * hover_weight);
-    mix(hovered, target, press * press_weight)
+    mix(theme.card, target, (hover + press) * weight * 0.6)
 }
 
-/// 分组内相邻行分隔线颜色。
 fn divider_color(dark: bool, high_contrast: bool, theme: Theme) -> u32 {
     if high_contrast {
         theme.text
-    } else if dark {
-        DIVIDER_DARK
     } else {
-        DIVIDER_LIGHT
+        theme::separator_color(dark)
     }
 }
-
 /// 清理非有限或越界的混合强度。
 fn blend_strength(value: f32) -> f32 {
     if value.is_finite() {
@@ -689,6 +481,7 @@ struct HighlightSnapshot {
 struct HighlightState {
     origin: Instant,
     model: HighlightModel,
+    avatar: VectorCache,
 }
 
 impl HighlightState {
@@ -696,6 +489,7 @@ impl HighlightState {
         Self {
             origin: Instant::now(),
             model: HighlightModel::new(),
+            avatar: VectorCache::default(),
         }
     }
 
@@ -808,22 +602,18 @@ fn paint_check(
     }
 }
 
-/// 构造账户行；仅负责绘制，不附加 ID 或事件监听。
-pub fn row(data: Row, theme: Theme, dark: bool) -> gpui::Div {
-    row_with_surface(data, theme, dark, RowSurface::default(), usize::MAX)
-}
-
-/// 带悬停/按下底色的账户行实现；`row` 保持空闲态兼容。
+/// 选中和短时强调不改变列宽、文字位置以及命中区域。
 fn row_with_surface(
     data: Row,
+    measured: &MeasuredRow,
     theme: Theme,
     dark: bool,
     surface: RowSurface,
     row_id: usize,
+    vector_cache: VectorCache,
 ) -> gpui::Div {
     let Row {
-        mut title,
-        mut secondary,
+        identity,
         code,
         remaining,
         period,
@@ -833,68 +623,27 @@ fn row_with_surface(
         base_size,
         edges,
         zh,
+        selected,
+        highlighted,
+        compact,
+        width,
+        show_identity,
+        detail_above,
     } = data;
     let scale = row_scale(base_size);
-
-    // 清理换行；异常数据不撑高行，也不在界面中显示控制字符。
-    title.retain(|character| !matches!(character, '\n' | '\r'));
-    secondary.retain(|character| !matches!(character, '\n' | '\r'));
-    secondary = secondary.trim().to_owned();
-    let has_secondary = !secondary.is_empty();
-
-    let initial = title
-        .chars()
-        .next()
-        .map(|character| character.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "?".to_owned());
-
-    let avatar_colors = avatar_palette(&title, dark, high_contrast, theme);
-    let avatar_bg = if high_contrast {
-        Background::from(rgba(avatar_colors.bg_a))
-    } else {
-        linear_gradient(
-            135.,
-            linear_color_stop(rgba(avatar_colors.bg_a), 0.0),
-            linear_color_stop(rgba(avatar_colors.bg_b), 1.0),
-        )
-    };
-    let mut avatar = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(AVATAR_SIZE * scale))
-        .rounded(px(AVATAR_RADIUS * scale))
-        .bg(avatar_bg)
-        .font_family(FONT_REGULAR)
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(AVATAR_TEXT_SIZE * scale))
-        .line_height(px(AVATAR_TEXT_SIZE * 1.2 * scale))
-        .text_color(rgba(avatar_colors.text))
-        .child(initial);
-    if high_contrast {
-        avatar = avatar.border_1().border_color(rgba(theme.text));
-    }
-
+    let columns = measured.columns;
+    let height = row_height(base_size, compact);
+    let avatar = measured.avatar.render(
+        columns.avatar_size,
+        theme,
+        high_contrast,
+        Some(vector_cache),
+    );
     let account_color = if high_contrast {
         theme.text
-    } else if dark {
-        ACCOUNT_DARK
     } else {
-        ACCOUNT_LIGHT
+        theme::muted_color(dark)
     };
-    let code_text = display_code(code.as_deref());
-
-    let code_line = div()
-        .flex_none()
-        .whitespace_nowrap()
-        .font_family(FONT_REGULAR)
-        .text_size(px(CODE_SIZE * scale))
-        .line_height(px(CODE_LINE_HEIGHT * scale))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgba(theme.text))
-        .child(code_text);
-
     let mut main = div()
         .flex()
         .flex_col()
@@ -902,11 +651,21 @@ fn row_with_surface(
         .min_w_0()
         .justify_center()
         .items_start()
-        .gap(px(INFO_GAP * scale))
-        .child(code_line);
+        .gap(px(2. * scale))
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .font_family(FONT_REGULAR)
+                .text_size(px(columns.code_size))
+                .line_height(px(measured.code_line))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgba(theme.text))
+                .child(display_code(code.as_deref())),
+        );
 
-    if has_secondary || pinned {
-        let mut secondary_row = div()
+    if !identity.text.is_empty() || pinned {
+        let mut detail = div()
             .w_full()
             .flex_none()
             .min_w_0()
@@ -915,42 +674,49 @@ fn row_with_surface(
             .items_center()
             .gap(px(4. * scale));
         if pinned {
-            secondary_row = secondary_row.child(
+            detail = detail.child(
                 div()
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .font_family(FONT_ICON)
+                    .w(px(PIN_SIZE * scale))
                     .text_size(px(PIN_SIZE * scale))
                     .line_height(px(PIN_LINE_HEIGHT * scale))
                     .text_color(rgba(pin_color(theme, dark, high_contrast)))
                     .child(PIN_GLYPH),
             );
         }
-        if has_secondary {
-            secondary_row = secondary_row.child(
+        if !identity.text.is_empty() {
+            detail = detail.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_family(FONT_REGULAR)
-                    .text_size(px(SECONDARY_SIZE * scale))
-                    .line_height(px(SECONDARY_LINE_HEIGHT * scale))
+                    .text_size(px(columns.secondary_size))
+                    .line_height(px(measured.secondary_line))
                     .text_color(rgba(account_color))
-                    .child(secondary),
+                    .child(measured.secondary.clone()),
             );
         }
-        main = main.child(secondary_row);
+        main = main.child(detail);
     }
 
-    // 右侧圆环/对勾固定在同一列，状态切换不改变列宽。
+    let shortened = identity.text != measured.secondary;
+    let mut info = main.id(("account-info", row_id));
+    if shortened {
+        let hint = measured.detail.clone();
+        info = info
+            .tooltip_show_delay(std::time::Duration::from_millis(TOOLTIP_DELAY_MS))
+            .tooltip(move |_window, cx| {
+                overlays::tooltip_view(hint.to_string(), theme, dark, high_contrast, base_size, cx)
+            });
+    }
     let side = div()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(RING_COLUMN * scale))
+        .w(px(columns.ring.column))
         .child(ring_or_check(
             row_id,
             remaining,
@@ -961,18 +727,20 @@ fn row_with_surface(
             high_contrast,
             base_size,
             zh,
+            columns.ring,
         ));
 
-    let surface_color = row_surface_color(theme, dark, high_contrast, surface);
-    let (tl, tr, br, bl) = corner_radii(edges, GROUP_RADIUS * scale);
+    let surface_color = selection_color(theme, dark, high_contrast, surface, selected, highlighted);
+    let (tl, tr, br, bl) = corner_radii(edges, GROUP_RADIUS);
     let mut row = div()
+        .relative()
         .w_full()
-        .h(px(row_height(base_size)))
-        .px(px(ROW_PADDING_X * scale))
+        .h(px(height))
+        .px(px(columns.padding))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(ROW_GAP * scale))
+        .gap(px(columns.gap))
         .overflow_hidden()
         .rounded_tl(px(tl))
         .rounded_tr(px(tr))
@@ -981,7 +749,7 @@ fn row_with_surface(
         .bg(rgba(surface_color))
         .font_family(FONT_REGULAR)
         .child(avatar)
-        .child(main)
+        .child(info)
         .child(side);
 
     if high_contrast {
@@ -993,23 +761,107 @@ fn row_with_surface(
             row = row.border_b_1();
         }
     }
-
     if shows_divider(edges) {
-        let divider = divider_color(dark, high_contrast, theme);
-        row = row.relative().child(
+        row = row.child(
             div()
                 .absolute()
-                .left(px((ROW_PADDING_X + AVATAR_SIZE + ROW_GAP) * scale))
-                .right(px(ROW_PADDING_X * scale))
+                .left(px(columns.padding + columns.avatar_size + columns.gap))
+                .right(px(columns.padding))
                 .bottom_0()
                 .h(px(1.))
-                .bg(rgba(divider)),
+                .bg(rgba(divider_color(dark, high_contrast, theme))),
         );
     }
-
+    let accent = if high_contrast {
+        theme.text
+    } else {
+        theme.accent
+    };
+    if selected {
+        row = row.child(
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(8.))
+                .bottom(px(8.))
+                .w(px(2.))
+                .bg(rgba(accent)),
+        );
+    }
+    if highlighted || (selected && high_contrast) {
+        row = row.child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .bottom(px(2.))
+                .left(px(2.))
+                .right(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(accent)),
+        );
+    }
+    // 浮层位于当前行次行位置。锚点采用行尾的本地原点，避免把行高叠加两次。
+    if selected && show_identity && shortened {
+        let detail = div()
+            .w(px(width))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgba(accent))
+            .bg(rgba(theme.card | 0xff))
+            .font_family(FONT_REGULAR)
+            .text_color(rgba(theme.text))
+            .text_size(px(columns.secondary_size))
+            .line_height(px(measured.secondary_line))
+            .whitespace_normal()
+            .child(measured.detail.clone());
+        let (corner, offset) = if detail_above {
+            (gpui::Anchor::BottomLeft, -height)
+        } else {
+            (
+                gpui::Anchor::TopLeft,
+                (height - measured.secondary_line - 8.).min(height * 0.56) - height,
+            )
+        };
+        return div().relative().w_full().child(row).child(deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Local)
+                .anchor(corner)
+                .position(point(px(0.), px(offset)))
+                .snap_to_window()
+                .child(detail),
+        ));
+    }
     row
 }
 
+fn selection_color(
+    theme: Theme,
+    dark: bool,
+    high_contrast: bool,
+    surface: RowSurface,
+    selected: bool,
+    highlighted: bool,
+) -> u32 {
+    let base = row_surface_color(theme, dark, high_contrast, surface);
+    if !(selected || highlighted) || high_contrast {
+        return base;
+    }
+    let tint = match (dark, highlighted) {
+        (true, true) => 0.145,
+        (true, false) => 0.12,
+        (false, true) => 0.10,
+        (false, false) => 0.075,
+    };
+    // 限制强调叠层，保留临期数字和次行文字的对比度。
+    mix(
+        theme.card,
+        theme.accent,
+        tint + 0.03 * surface.hover + 0.025 * surface.press,
+    )
+}
 /// 圆环或对勾区域；两种状态占用同一尺寸与位置。
 fn ring_or_check(
     row_id: usize,
@@ -1021,10 +873,11 @@ fn ring_or_check(
     high_contrast: bool,
     base_size: f32,
     zh: bool,
+    metrics: Ring,
 ) -> AnyElement {
     let scale = row_scale(base_size);
-    let diameter = RING_SIZE * scale;
-    let stroke = RING_STROKE * scale;
+    let diameter = metrics.diameter;
+    let stroke = metrics.stroke;
     if copied {
         let color = copied_check_color(theme, dark, high_contrast);
         return canvas(
@@ -1038,7 +891,7 @@ fn ring_or_check(
     }
 
     let label = ring_label(remaining, period);
-    let font = ring_font_size(base_size, &label);
+    let font = metrics.font_size(&label);
     let colors = timer_colors(remaining, period, theme, dark, high_contrast);
     let progress = countdown_progress(remaining, period);
     let ring = div()
@@ -1063,7 +916,7 @@ fn ring_or_check(
         .child(
             div()
                 .font_family(FONT_REGULAR)
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::BOLD)
                 .text_size(px(font))
                 .line_height(px(font * 1.12))
                 .text_color(rgba(colors.text))
@@ -1072,11 +925,17 @@ fn ring_or_check(
 
     let mut ring = ring;
     if period > 0 {
-        let hint = ring_tooltip_text(remaining, period, zh);
         ring = ring
             .tooltip_show_delay(std::time::Duration::from_millis(TOOLTIP_DELAY_MS))
             .tooltip(move |_window, cx| {
-                overlays::tooltip_view(hint.clone(), theme, dark, high_contrast, cx)
+                overlays::tooltip_view(
+                    ring_tooltip_text(remaining, period, zh),
+                    theme,
+                    dark,
+                    high_contrast,
+                    base_size,
+                    cx,
+                )
             });
     }
     ring.into_any()
@@ -1084,7 +943,7 @@ fn ring_or_check(
 
 /// 构造带悬停底色动画的账户行；返回带独立悬停事件的整行元素。
 pub fn enhanced_row(
-    data: Row,
+    mut data: Row,
     theme: Theme,
     dark: bool,
     animate: bool,
@@ -1092,9 +951,9 @@ pub fn enhanced_row(
     cx: &mut gpui::App,
     id: usize,
 ) -> AnyElement {
-    if data.high_contrast {
-        return row(data, theme, dark).into_any();
-    }
+    data.show_identity &= window.last_input_was_keyboard();
+    let measured = data.identity.measure(&data, window, theme, dark);
+    let animate = animate && !data.high_contrast;
 
     let state = window.use_keyed_state(("enhanced-row-highlight", id), cx, |_, _| {
         HighlightState::new()
@@ -1122,7 +981,8 @@ pub fn enhanced_row(
     let up_state = state.clone();
     let up_out_state = state.clone();
 
-    let row = row_with_surface(data, theme, dark, surface, id);
+    let vector_cache = state.read(cx).avatar.clone();
+    let row = row_with_surface(data, &measured, theme, dark, surface, id, vector_cache);
     div()
         .relative()
         .w_full()
@@ -1193,70 +1053,55 @@ mod tests {
     }
 
     fn light_theme() -> Theme {
-        Theme {
-            panel: 0xf2f3f7ff,
-            card: 0xffffffff,
-            input: 0xf4f5faff,
-            text: 0x1d1d2bff,
-            code: 0xf0f1f8ff,
-            accent: 0x5856d6ff,
-        }
+        theme::palette(false, false)
     }
 
     fn dark_theme() -> Theme {
-        Theme {
-            panel: 0x1c1d26ff,
-            card: 0x262735ff,
-            input: 0x2b2d3dff,
-            text: 0xf2f3f8ff,
-            code: 0x1f2130ff,
-            accent: 0x7c7af0ff,
-        }
+        theme::palette(true, false)
     }
 
     #[test]
-    fn fade_endpoints_at_120ms_and_retarget_from_current() {
+    fn fade_endpoints_at_90ms_and_retarget_from_current() {
         let mut model = HighlightModel::new();
         assert!(model.hover(1_000, true, true));
         assert_close(model.hover.value(1_000), 0.);
-        assert_close(model.hover.value(1_060), 0.5);
-        assert_close(model.hover.value(1_120), 1.);
-        assert!(model.snapshot(1_119, true).animating);
-        assert!(!model.snapshot(1_120, true).animating);
+        assert_close(model.hover.value(1_045), 0.5);
+        assert_close(model.hover.value(1_090), 1.);
+        assert!(model.snapshot(1_089, true).animating);
+        assert!(!model.snapshot(1_090, true).animating);
 
         assert!(model.hover(2_000, false, true));
         assert_close(model.hover.value(2_000), 1.);
-        assert_close(model.hover.value(2_060), 0.5);
-        assert_close(model.hover.value(2_120), 0.);
-        assert!(model.snapshot(2_119, true).animating);
-        assert!(!model.snapshot(2_120, true).animating);
+        assert_close(model.hover.value(2_045), 0.5);
+        assert_close(model.hover.value(2_090), 0.);
+        assert!(model.snapshot(2_089, true).animating);
+        assert!(!model.snapshot(2_090, true).animating);
 
-        // 快速反向操作从当前进度接续。
         assert!(model.hover(3_000, true, true));
-        assert_close(model.hover.value(3_060), 0.5);
-        assert!(model.hover(3_060, false, true));
-        assert_close(model.hover.value(3_060), 0.5);
-        assert_close(model.hover.value(3_120), 0.25);
-        assert_close(model.hover.value(3_180), 0.);
+        assert_close(model.hover.value(3_045), 0.5);
+        assert!(model.hover(3_045, false, true));
+        assert_close(model.hover.value(3_045), 0.5);
+        assert_close(model.hover.value(3_090), 0.25);
+        assert_close(model.hover.value(3_135), 0.);
     }
 
     #[test]
-    fn press_endpoints_at_80ms() {
+    fn press_endpoints_at_50ms() {
         let mut model = HighlightModel::new();
         assert!(model.hover(0, true, true));
         assert!(model.press(0, true, true));
         assert_close(model.press.value(0), 0.);
-        assert_close(model.press.value(40), 0.5);
-        assert_close(model.press.value(80), 1.);
-        assert!(model.press.active(79));
-        assert!(!model.press.active(80));
+        assert_close(model.press.value(25), 0.5);
+        assert_close(model.press.value(50), 1.);
+        assert!(model.press.active(49));
+        assert!(!model.press.active(50));
 
         assert!(model.press(100, false, true));
         assert_close(model.press.value(100), 1.);
-        assert_close(model.press.value(140), 0.5);
-        assert_close(model.press.value(180), 0.);
-        assert!(model.press.active(179));
-        assert!(!model.press.active(180));
+        assert_close(model.press.value(125), 0.5);
+        assert_close(model.press.value(150), 0.);
+        assert!(model.press.active(149));
+        assert!(!model.press.active(150));
     }
 
     #[test]
@@ -1346,44 +1191,6 @@ mod tests {
     }
 
     #[test]
-    fn measured_yahei_widths_fit_narrow_panel_and_ring() {
-        // 340 窗口减去列表左右 10px 与 6px 滚动条后的账户行宽度。
-        let row_width = 340. - 20. - 6.;
-        for base in [11., 13., 17.] {
-            let scale = row_scale(base);
-            let main = row_width
-                - 2. * ROW_PADDING_X * scale
-                - AVATAR_SIZE * scale
-                - ROW_GAP * scale
-                - RING_COLUMN * scale;
-            for code in ["012345", "0001234", "00001234", "99999999"] {
-                let text = display_code(Some(code));
-                let width = estimated_text_width(&text, CODE_SIZE * scale);
-                assert!(
-                    width <= main,
-                    "code {code} clipped at base={base}: {width} > {main}"
-                );
-            }
-            for label in [
-                "0", "24", "3561", "9999", "2.8h", "10h", "28h", "42d", "999d", "999h", "68y",
-            ] {
-                let font = ring_font_size(base, label);
-                let width = estimated_text_width(label, font);
-                let limit = ring_text_width_limit(base, font);
-                assert!(
-                    width <= limit + 0.05,
-                    "ring label {label} overflow at base={base}: {width} > {limit}"
-                );
-                assert!(font >= RING_FONT_MIN);
-            }
-            assert!(ring_text_width_limit(base, ring_font_size(base, "3561")) > 0.);
-        }
-        // 实测字宽比例：8 位带分隔验证码宽度约 4.9873em，不再使用 Consolas 0.62 估算。
-        assert_close(estimated_text_width("0000 1234", 20.), 99.744);
-        assert_close(estimated_text_width("0", 40.), 23.456);
-    }
-
-    #[test]
     fn ring_progress_and_labels_preserve_remaining_and_period_semantics() {
         // 1 秒周期剩 1 秒仍是满环；其余比例直接由 remaining / period 计算。
         assert_close(countdown_progress(1, 1), 1.);
@@ -1401,99 +1208,6 @@ mod tests {
             ring_tooltip_text(i32::MAX, i32::MAX, true),
             format!("{} 秒", i32::MAX)
         );
-    }
-
-    #[test]
-    fn four_digit_timer_keeps_inner_padding_at_85_100_130_percent() {
-        let label = ring_label(3561, 3600);
-        assert_eq!(label, "3561");
-        for base in [11., 13., 17.] {
-            let scale = row_scale(base);
-            let font = ring_font_size(base, &label);
-            let normal = (base * RING_TEXT_RATIO).clamp(RING_FONT_MIN, RING_FONT_MAX);
-            let width = estimated_text_width(&label, font);
-            let arc_limit = ring_text_width_limit(base, font);
-            let center_limit = ring_center_width_limit(base);
-            let inner_without_stroke = (RING_SIZE - 2. * RING_STROKE) * scale;
-            assert!(font < normal, "four digits should shrink at base={base}");
-            assert!(font >= RING_FONT_MIN);
-            assert!(
-                width <= arc_limit + 0.01,
-                "four digit overflow at base={base}: {width} > {arc_limit}"
-            );
-            // 圆弧内留白不小于约 8 个逻辑像素（随字号缩放），且考虑文字半高弦宽。
-            assert!(arc_limit <= center_limit + 1e-4);
-            assert!(
-                inner_without_stroke - width >= RING_TEXT_PADDING * scale - 0.01,
-                "four digit inner padding too small at base={base}: {} < {}",
-                inner_without_stroke - width,
-                RING_TEXT_PADDING * scale
-            );
-        }
-    }
-
-    #[test]
-    fn one_to_three_digit_timers_keep_normal_font_at_all_scales() {
-        for base in [11., 13., 17.] {
-            let normal = (base * RING_TEXT_RATIO).clamp(RING_FONT_MIN, RING_FONT_MAX);
-            for label in ["1", "24", "356", "999"] {
-                let font = ring_font_size(base, label);
-                assert_close(font, normal);
-                let width = estimated_text_width(label, font);
-                let limit = ring_text_width_limit(base, font);
-                assert!(
-                    width <= limit + 0.01,
-                    "{label} overflow at base={base}: {width} > {limit}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn compact_long_periods_fit_at_85_percent_and_i32_max() {
-        let labels = [
-            ring_label(10_000, 36_000),
-            ring_label(36_000, 36_000),
-            ring_label(100_000, 100_000),
-            ring_label(999 * 86400, 999 * 86400),
-            ring_label(3600 * 1000, 3600 * 1000),
-            ring_label(i32::MAX, i32::MAX),
-        ];
-        assert_eq!(ring_label(i32::MAX, i32::MAX), "68y");
-        for base in [11., 13., 17.] {
-            for label in &labels {
-                assert!(
-                    label.chars().count() <= 4,
-                    "compact label too long: {label}"
-                );
-                let font = ring_font_size(base, label.as_str());
-                let width = estimated_text_width(label.as_str(), font);
-                let limit = ring_text_width_limit(base, font);
-                assert!(font >= RING_FONT_MIN);
-                assert!(
-                    width <= limit + 0.01,
-                    "compact {label} overflow at base={base}: {width} > {limit}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn row_heights_and_ring_column_stay_stable_across_font_scales() {
-        for base in [11., 13., 17.] {
-            let scale = row_scale(base);
-            let height = row_height(base);
-            assert_close(height, ROW_HEIGHT * scale);
-            let main = main_content_height(base, true);
-            assert!(main + 2. * ROW_PADDING_Y * scale <= height + 1e-4);
-            assert!(AVATAR_SIZE * scale <= height);
-            assert!(RING_SIZE * scale <= height);
-            assert_close(row_height(base), row_height(base));
-            // 圆环列宽只依赖字号缩放，不随复制成功/剩余秒数变化。
-            assert_close(RING_COLUMN * scale, 40. * scale);
-        }
-        assert_close(row_height(13.), 68.);
-        assert_close(row_height(f32::NAN), 68.);
     }
 
     #[test]
@@ -1521,15 +1235,16 @@ mod tests {
 
     #[test]
     fn row_edges_map_to_continuous_group_corners() {
+        assert_eq!(GROUP_RADIUS, 12.);
         assert_eq!(
             corner_radii(
                 RowEdges {
                     first: true,
                     last: false
                 },
-                14.
+                GROUP_RADIUS
             ),
-            (14., 14., 0., 0.)
+            (12., 12., 0., 0.)
         );
         assert_eq!(
             corner_radii(
@@ -1537,7 +1252,7 @@ mod tests {
                     first: false,
                     last: false
                 },
-                14.
+                GROUP_RADIUS
             ),
             (0., 0., 0., 0.)
         );
@@ -1547,9 +1262,9 @@ mod tests {
                     first: false,
                     last: true
                 },
-                14.
+                GROUP_RADIUS
             ),
-            (0., 0., 14., 14.)
+            (0., 0., 12., 12.)
         );
         assert_eq!(
             corner_radii(
@@ -1557,9 +1272,9 @@ mod tests {
                     first: true,
                     last: true
                 },
-                14.
+                GROUP_RADIUS
             ),
-            (14., 14., 14., 14.)
+            (12., 12., 12., 12.)
         );
         assert!(shows_divider(RowEdges {
             first: true,
@@ -1602,8 +1317,8 @@ mod tests {
             assert!(contrast(normal.fill, theme.card) >= 3.0);
             assert!(contrast(warning.fill, theme.card) >= 3.0);
             assert!(contrast(critical.fill, theme.card) >= 3.0);
-            assert!(contrast(ACCOUNT_LIGHT, light.card) >= 4.5);
-            assert!(contrast(ACCOUNT_DARK, dark.card) >= 4.5);
+            assert!(contrast(theme::muted_color(false), light.card) >= 4.5);
+            assert!(contrast(theme::muted_color(true), dark.card) >= 4.5);
             assert!(contrast(divider_color(is_dark, false, theme), theme.card) < 1.6);
         }
         let hc = timer_colors(3, 30, light, false, true);
@@ -1625,8 +1340,8 @@ mod tests {
 
         let copied_light = copied_check_color(light, false, false);
         let copied_dark = copied_check_color(dark, true, false);
-        assert_eq!(copied_light, COPIED_LIGHT);
-        assert_eq!(copied_dark, COPIED_DARK);
+        assert_eq!(copied_light, 0x15804bff);
+        assert_eq!(copied_dark, 0x59dfa0ff);
         assert!(contrast(copied_light, light.card) >= 4.5);
         assert!(contrast(copied_dark, dark.card) >= 4.5);
         assert_eq!(copied_check_color(light, false, true), light.text);
@@ -1634,23 +1349,47 @@ mod tests {
     }
 
     #[test]
+    fn selected_rows_remain_legible_on_solid_and_glass_when_pressed() {
+        for dark in [false, true] {
+            for glass in [false, true] {
+                let theme = theme::palette(dark, glass);
+                let composite = |bg, fg| mix(bg, fg, (fg & 255) as f32 / 255.);
+                let desktop = if dark { 0xffffffff } else { 0x000000ff };
+                let panel = composite(desktop, theme.panel);
+                let hovered = RowSurface {
+                    hover: 1.,
+                    press: 0.,
+                };
+                let unselected = selection_color(theme, dark, false, hovered, false, false);
+                let selected = selection_color(theme, dark, false, hovered, true, false);
+                assert_ne!(selected, unselected);
+                let highlight = selection_color(
+                    theme,
+                    dark,
+                    false,
+                    RowSurface {
+                        hover: 1.,
+                        press: 1.,
+                    },
+                    true,
+                    true,
+                );
+                let background = composite(panel, highlight);
+                for remaining in [11, 10, 6, 5, 4, 3, 1] {
+                    let colors = timer_colors(remaining, 30, theme, dark, false);
+                    assert!(contrast(background, colors.text) >= 4.5);
+                }
+                assert!(contrast(background, theme::muted_color(dark)) >= 4.5);
+                assert!(contrast(background, theme.accent) >= 3.);
+                assert!(contrast(background, theme::success_color(dark)) >= 3.);
+            }
+        }
+    }
+
+    #[test]
     fn hover_and_press_surfaces_preserve_alpha_and_borderless_groups() {
-        let light = Theme {
-            panel: 0xf2f3f7d1,
-            card: 0xffffffd6,
-            input: 0xf4f5faff,
-            text: 0x1d1d2bff,
-            code: 0xf0f1f8ff,
-            accent: 0x5856d6ff,
-        };
-        let dark = Theme {
-            panel: 0x1c1d26db,
-            card: 0x262735e6,
-            input: 0x2b2d3dff,
-            text: 0xf2f3f8ff,
-            code: 0x1f2130ff,
-            accent: 0x7c7af0ff,
-        };
+        let light = theme::palette(false, true);
+        let dark = theme::palette(true, true);
         for (theme, is_dark) in [(light, false), (dark, true)] {
             let idle = row_surface_color(theme, is_dark, false, RowSurface::default());
             assert_eq!(idle, theme.card);

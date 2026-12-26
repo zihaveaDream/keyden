@@ -60,8 +60,12 @@ pub struct Config {
 
 /// 同步操作结果（含 Vault，故不实现 Debug）
 pub enum Reply {
+    /// 当前绑定与用户操作所针对的 Gist 不一致，没有发起网络请求。
+    BindingChanged(Config),
     Validated,
-    Pushed { created: Option<String> },
+    Pushed {
+        created: Option<String>,
+    },
     Pulled(Vault),
     Checked(bool),
 }
@@ -86,11 +90,12 @@ pub fn execute(
     operation: Operation,
     vault: &Vault,
     proxy: &str,
+    expected_gist: Option<&str>,
     validation_token: Option<&str>,
 ) -> Result<Reply, String> {
     #[cfg(any(feature = "migration-fixture", test))]
     {
-        let _ = (operation, vault, proxy, validation_token);
+        let _ = (operation, vault, proxy, expected_gist, validation_token);
         Err(ERR_OFFLINE.to_string())
     }
     #[cfg(all(not(feature = "migration-fixture"), not(test)))]
@@ -101,6 +106,7 @@ pub fn execute(
             operation,
             vault,
             proxy,
+            expected_gist,
             validation_token,
         )
     }
@@ -202,7 +208,7 @@ fn read_gist_id(secrets: &dyn Secrets) -> Result<Option<String>, String> {
 }
 
 /// Gist ID：非空 ASCII 十六进制，最长 64
-fn valid_gist_id(id: &str) -> bool {
+pub(crate) fn valid_gist_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= GIST_ID_MAX && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -252,10 +258,19 @@ fn execute_with(
     operation: Operation,
     vault: &Vault,
     proxy: &str,
+    expected_gist: Option<&str>,
     validation_token: Option<&str>,
 ) -> Result<Reply, String> {
     let token = read_token(secrets)?;
     let gist_id = read_gist_id(secrets)?;
+
+    // 用户确认创建（无 ID）和更新（已有 ID）是不同操作，不能因后台凭据改变而互换。
+    if operation != Operation::Validate && gist_id.as_deref() != expected_gist {
+        return Ok(Reply::BindingChanged(Config {
+            token_tail: token.as_deref().and_then(tail_of),
+            gist_id,
+        }));
+    }
 
     match operation {
         Operation::Validate => {
@@ -273,8 +288,11 @@ fn execute_with(
             Ok(Reply::Validated)
         }
         Operation::Push | Operation::ForcePush => {
-            // 手动推送允许未绑定：核心在无 gist_id 时新建，ID 仅回传不在此保存
+            // 仅确认过的新建操作允许缺少绑定；强制推送绝不退化为创建备份。
             let token = token.ok_or_else(|| ERR_NO_TOKEN.to_string())?;
+            if operation == Operation::ForcePush && gist_id.is_none() {
+                return Err(ERR_UNBOUND.to_owned());
+            }
             let cfg = SyncConfig {
                 token,
                 gist_id,
@@ -322,10 +340,16 @@ fn execute_with(
                 proxy: proxy.to_string(),
             };
             let remote = backend.fetch(&gist_id, &cfg).map_err(map_error)?;
-            // 与核心判断一致：版本更高，或更新时间更晚且内容不同
-            let newer = remote.vault_version > vault.vault_version
-                || (remote.updated_at > vault.updated_at && remote != *vault);
-            Ok(Reply::Checked(newer))
+            // 先报告普通推送会触发的保护，避免把同版本的不同内容说成已同步。
+            if vault.tokens.is_empty() && !remote.tokens.is_empty() {
+                return Err(ERR_EMPTY_LOCAL.to_owned());
+            }
+            if remote.vault_version == vault.vault_version && remote != *vault {
+                return Err(ERR_CONFLICT.to_owned());
+            }
+            Ok(Reply::Checked(
+                remote.vault_version > vault.vault_version || remote.updated_at > vault.updated_at,
+            ))
         }
     }
 }
@@ -343,6 +367,7 @@ fn map_error(err: SyncError) -> String {
         SyncError::NoToken => ERR_NO_TOKEN,
         SyncError::NoGist => ERR_UNBOUND,
         SyncError::Api(401) => ERR_UNAUTHORIZED,
+        SyncError::Api(403) => "forbidden",
         SyncError::Api(404) => ERR_NOT_FOUND,
         SyncError::Api(_) => ERR_API,
         SyncError::Network(message) => {
@@ -693,9 +718,14 @@ mod tests {
         let secrets = FakeSecrets::with(&[(KEY_GITHUB_TOKEN, TOKEN)]);
         let backend = FakeBackend::new();
         let local = vault(1, 10.0);
-        for operation in [Operation::AutoPush, Operation::Pull, Operation::Check] {
+        for operation in [
+            Operation::AutoPush,
+            Operation::ForcePush,
+            Operation::Pull,
+            Operation::Check,
+        ] {
             assert_eq!(
-                execute_with(&secrets, &backend, operation, &local, "", None).err(),
+                execute_with(&secrets, &backend, operation, &local, "", None, None).err(),
                 Some("unbound".to_string()),
                 "{:?} 缺绑定应返回 unbound",
                 operation
@@ -712,14 +742,14 @@ mod tests {
         let empty = FakeSecrets::new();
         for operation in [Operation::Push, Operation::ForcePush, Operation::Validate] {
             assert_eq!(
-                execute_with(&empty, &backend, operation, &local, "", None).err(),
+                execute_with(&empty, &backend, operation, &local, "", None, None).err(),
                 Some("no_token".to_string())
             );
         }
         let bound = FakeSecrets::with(&[(KEY_GIST_ID, GIST)]);
         for operation in [Operation::AutoPush, Operation::Pull, Operation::Check] {
             assert_eq!(
-                execute_with(&bound, &backend, operation, &local, "", None).err(),
+                execute_with(&bound, &backend, operation, &local, "", Some(GIST), None).err(),
                 Some("no_token".to_string())
             );
         }
@@ -728,11 +758,44 @@ mod tests {
     }
 
     #[test]
+    fn changed_binding_stops_all_gist_operations_before_any_request() {
+        let unbound = FakeSecrets::with(&[(KEY_GITHUB_TOKEN, TOKEN)]);
+        let bound = bound_secrets();
+        let backend = FakeBackend::new();
+        let local = vault(1, 10.);
+        for operation in [
+            Operation::Push,
+            Operation::AutoPush,
+            Operation::ForcePush,
+            Operation::Check,
+            Operation::Pull,
+        ] {
+            for (secrets, expected, actual) in [
+                (&unbound, Some(GIST), None),
+                (&bound, None, Some(GIST)),
+                (&bound, Some("abc123"), Some(GIST)),
+            ] {
+                let result =
+                    execute_with(secrets, &backend, operation, &local, "", expected, None).unwrap();
+                let Reply::BindingChanged(config) = result else {
+                    panic!("外部绑定变化应撤销本次操作")
+                };
+                assert_eq!(config.gist_id.as_deref(), actual);
+                assert_eq!(config.token_tail.as_deref(), Some("9876"));
+            }
+        }
+        assert!(backend.push_calls.borrow().is_empty());
+        assert!(backend.fetch_calls.borrow().is_empty());
+        assert!(backend.validate_token_seen.borrow().is_none());
+    }
+
+    #[test]
     fn manual_push_without_binding_creates_and_never_saves_id() {
         let secrets = FakeSecrets::with(&[(KEY_GITHUB_TOKEN, TOKEN)]);
         let backend = FakeBackend::new().pushing(Ok(PushOutcome::Created("abc123".to_string())));
         let local = vault(2, 10.0);
-        let reply = execute_with(&secrets, &backend, Operation::Push, &local, "", None).unwrap();
+        let reply =
+            execute_with(&secrets, &backend, Operation::Push, &local, "", None, None).unwrap();
         match reply {
             Reply::Pushed { created: Some(id) } => assert_eq!(id, "abc123"),
             _ => panic!("手动推送新建应返回 created"),
@@ -751,7 +814,16 @@ mod tests {
         let local = vault(3, 10.0);
 
         let backend = FakeBackend::new().pushing(Ok(PushOutcome::Updated(GIST.to_string())));
-        let reply = execute_with(&secrets, &backend, Operation::Push, &local, "", None).unwrap();
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::Push,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Pushed { created: None }));
         let calls = backend.push_calls.borrow();
         assert_eq!(calls.len(), 1);
@@ -759,8 +831,16 @@ mod tests {
         assert_eq!(calls[0].1.as_deref(), Some(GIST));
 
         let backend = FakeBackend::new().pushing(Ok(PushOutcome::Updated(GIST.to_string())));
-        let reply =
-            execute_with(&secrets, &backend, Operation::ForcePush, &local, "", None).unwrap();
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::ForcePush,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Pushed { created: None }));
         assert!(backend.push_calls.borrow()[0].0, "仅 ForcePush 强制");
     }
@@ -771,7 +851,7 @@ mod tests {
             (408, "temporary"),
             (503, "temporary"),
             (401, "unauthorized"),
-            (403, "api_error"),
+            (403, "forbidden"),
             (404, "not_found"),
         ] {
             let backend = FakeBackend::new().pushing(Err(SyncError::Api(status)));
@@ -781,6 +861,7 @@ mod tests {
                 Operation::AutoPush,
                 &vault(1, 0.),
                 "",
+                Some(GIST),
                 None,
             );
             assert_eq!(result.err().as_deref(), Some(expected));
@@ -792,7 +873,16 @@ mod tests {
         let bound = bound_secrets();
         let local = vault(4, 10.0);
         let backend = FakeBackend::new().pushing(Ok(PushOutcome::Updated(GIST.to_string())));
-        let reply = execute_with(&bound, &backend, Operation::AutoPush, &local, "", None).unwrap();
+        let reply = execute_with(
+            &bound,
+            &backend,
+            Operation::AutoPush,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Pushed { created: None }));
         let calls = backend.push_calls.borrow();
         assert_eq!(calls.len(), 1);
@@ -806,7 +896,16 @@ mod tests {
         let unbound = FakeSecrets::with(&[(KEY_GITHUB_TOKEN, TOKEN)]);
         let backend = FakeBackend::new();
         assert_eq!(
-            execute_with(&unbound, &backend, Operation::AutoPush, &local, "", None).err(),
+            execute_with(
+                &unbound,
+                &backend,
+                Operation::AutoPush,
+                &local,
+                "",
+                None,
+                None
+            )
+            .err(),
             Some("unbound".to_string())
         );
         assert!(backend.push_calls.borrow().is_empty());
@@ -819,19 +918,46 @@ mod tests {
 
         let backend = FakeBackend::new().validating(Err(SyncError::Api(401)));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Validate, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Validate,
+                &local,
+                "",
+                None,
+                None
+            )
+            .err(),
             Some("unauthorized".to_string())
         );
 
         let backend = FakeBackend::new().pushing(Err(SyncError::Api(401)));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Push, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Push,
+                &local,
+                "",
+                Some(GIST),
+                None
+            )
+            .err(),
             Some("unauthorized".to_string())
         );
 
         let backend = FakeBackend::new().fetching(Err(SyncError::Api(401)));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Pull, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Pull,
+                &local,
+                "",
+                Some(GIST),
+                None
+            )
+            .err(),
             Some("unauthorized".to_string())
         );
     }
@@ -845,23 +971,49 @@ mod tests {
             "timed out reading response".to_string(),
         )));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Validate, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Validate,
+                &local,
+                "",
+                None,
+                None
+            )
+            .err(),
             Some("timeout".to_string())
         );
 
         let backend =
             FakeBackend::new().fetching(Err(SyncError::Network("operation timeout".to_string())));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Pull, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Pull,
+                &local,
+                "",
+                Some(GIST),
+                None
+            )
+            .err(),
             Some("timeout".to_string())
         );
 
         let backend = FakeBackend::new().pushing(Err(SyncError::Network(
             "connection refused via http://127.0.0.1:1080".to_string(),
         )));
-        let error = execute_with(&secrets, &backend, Operation::Push, &local, "", None)
-            .err()
-            .unwrap();
+        let error = execute_with(
+            &secrets,
+            &backend,
+            Operation::Push,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .err()
+        .unwrap();
         assert_eq!(error, "network");
         assert!(!error.contains("127.0.0.1"), "错误不得泄漏代理地址");
     }
@@ -884,7 +1036,16 @@ mod tests {
         ] {
             let backend = FakeBackend::new().pushing(Err(error));
             assert_eq!(
-                execute_with(&secrets, &backend, Operation::Push, &local, "", None).err(),
+                execute_with(
+                    &secrets,
+                    &backend,
+                    Operation::Push,
+                    &local,
+                    "",
+                    Some(GIST),
+                    None
+                )
+                .err(),
                 Some(code.to_string()),
                 "错误 {code} 映射不符"
             );
@@ -898,7 +1059,16 @@ mod tests {
 
         let remote_new = vault(6, 90.0);
         let backend = FakeBackend::new().fetching(Ok(remote_new.clone()));
-        let reply = execute_with(&secrets, &backend, Operation::Pull, &local, "", None).unwrap();
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::Pull,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         match reply {
             Reply::Pulled(remote) => assert_eq!(remote, remote_new),
             _ => panic!("拉取应返回远端 Vault"),
@@ -911,23 +1081,95 @@ mod tests {
 
         // 版本更高
         let backend = FakeBackend::new().fetching(Ok(vault(6, 90.0)));
-        let reply = execute_with(&secrets, &backend, Operation::Check, &local, "", None).unwrap();
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::Check,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Checked(true)));
 
-        // 版本相同但远端更新时间更晚
-        let backend = FakeBackend::new().fetching(Ok(vault(5, 101.0)));
-        let reply = execute_with(&secrets, &backend, Operation::Check, &local, "", None).unwrap();
+        // 版本较低但远端更新时间更晚
+        let backend = FakeBackend::new().fetching(Ok(vault(4, 101.0)));
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::Check,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Checked(true)));
 
-        // 版本相同且时间不晚
-        let backend = FakeBackend::new().fetching(Ok(vault(5, 100.0)));
-        let reply = execute_with(&secrets, &backend, Operation::Check, &local, "", None).unwrap();
+        // 同版本内容出现差异时，优先报告冲突。
+        for time in [99., 101.] {
+            let backend = FakeBackend::new().fetching(Ok(vault(5, time)));
+            assert_eq!(
+                execute_with(
+                    &secrets,
+                    &backend,
+                    Operation::Check,
+                    &local,
+                    "",
+                    Some(GIST),
+                    None
+                )
+                .err(),
+                Some(ERR_CONFLICT.to_owned())
+            );
+        }
+        let mut nonempty = vault(6, 101.);
+        nonempty
+            .tokens
+            .push(keyden_core::models::Token::new("fixture", "", "", ""));
+        let backend = FakeBackend::new().fetching(Ok(nonempty));
+        assert_eq!(
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Check,
+                &local,
+                "",
+                Some(GIST),
+                None
+            )
+            .err(),
+            Some(ERR_EMPTY_LOCAL.to_owned())
+        );
+
+        // 内容一致
+        let backend = FakeBackend::new().fetching(Ok(local.clone()));
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::Check,
+            &local,
+            "",
+            Some(GIST),
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Checked(false)));
 
         // 检查失败必须返回固定码而非静默 false
         let backend = FakeBackend::new().fetching(Err(SyncError::Api(500)));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Check, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Check,
+                &local,
+                "",
+                Some(GIST),
+                None
+            )
+            .err(),
             Some("api_error".to_string())
         );
     }
@@ -944,6 +1186,7 @@ mod tests {
             Operation::Validate,
             &local,
             "",
+            None,
             Some("  ghp_temp_2222  "),
         )
         .unwrap();
@@ -960,6 +1203,7 @@ mod tests {
             Operation::Validate,
             &local,
             "",
+            None,
             Some("   "),
         )
         .unwrap();
@@ -971,8 +1215,16 @@ mod tests {
         );
 
         let backend = FakeBackend::new().validating(Ok(()));
-        let reply =
-            execute_with(&secrets, &backend, Operation::Validate, &local, "", None).unwrap();
+        let reply = execute_with(
+            &secrets,
+            &backend,
+            Operation::Validate,
+            &local,
+            "",
+            None,
+            None,
+        )
+        .unwrap();
         assert!(matches!(reply, Reply::Validated));
         assert_eq!(
             backend.validate_token_seen.borrow().as_deref(),
@@ -988,6 +1240,7 @@ mod tests {
             Operation::Validate,
             &local,
             "",
+            None,
             Some("ghp_temp_2222"),
         )
         .unwrap();
@@ -1004,7 +1257,16 @@ mod tests {
         let local = vault(1, 10.0);
         let backend = FakeBackend::new().validating(Err(SyncError::Api(500)));
         assert_eq!(
-            execute_with(&secrets, &backend, Operation::Validate, &local, "", None).err(),
+            execute_with(
+                &secrets,
+                &backend,
+                Operation::Validate,
+                &local,
+                "",
+                None,
+                None
+            )
+            .err(),
             Some("api_error".to_string())
         );
     }
@@ -1021,14 +1283,14 @@ mod tests {
             Operation::Check,
         ] {
             assert_eq!(
-                execute(operation, &local, "http://127.0.0.1:1080", None).err(),
+                execute(operation, &local, "http://127.0.0.1:1080", None, None).err(),
                 Some("offline".to_string()),
                 "{:?} 在非正常构建下必须返回 offline",
                 operation
             );
         }
         assert_eq!(
-            execute(Operation::Validate, &local, "", Some("ghp_temp_2222"),).err(),
+            execute(Operation::Validate, &local, "", None, Some("ghp_temp_2222"),).err(),
             Some("offline".to_string())
         );
     }

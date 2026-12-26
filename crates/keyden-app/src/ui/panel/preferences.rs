@@ -170,6 +170,12 @@ impl Panel {
             GeneralEvent::Theme(v) => Edit::Theme(*v),
             GeneralEvent::Language(v) => Edit::Language(*v),
             GeneralEvent::Font(v) => Edit::Font(*v),
+            GeneralEvent::Compact(compact) => {
+                self.compact = *compact;
+                self.projection_revision = None;
+                cx.notify();
+                return;
+            }
             GeneralEvent::Sort(v) => Edit::Sort(v.clone()),
             GeneralEvent::Autostart(v) => {
                 self.autostart_action(Some(*v), cx);
@@ -241,6 +247,13 @@ impl Panel {
             GeneralEvent::Sort(mode) => self.set_sort_by_name(mode == "name", cx),
             GeneralEvent::Font(_) => {
                 // 字号变动后旧的行高不可复用，回到列表时重新测量。
+                if let Some(page) = &self.pages.settings {
+                    page.update(cx, |page, cx| page.set_font_scale(settings.font_scale, cx));
+                }
+                self.search.update(cx, |input, cx| {
+                    input.set_font_size(theme::font_px(settings.font_scale));
+                    cx.notify();
+                });
                 self.projection_revision = None;
                 if self.tx.try_send(Action::Resize).is_err() {
                     self.status("调整窗口失败", "Could not resize window", cx);
@@ -344,72 +357,15 @@ impl Panel {
         let view = page.read(cx).sync.clone();
         let cloud = self.cloud.read(cx);
         let config = cloud.config();
-        let busy = cloud.busy();
+        let progress = cloud.progress(code);
         let cfg = self.prefs.settings();
         view.update(cx, |view, cx| {
-            view.refresh(
-                config,
-                cfg.auto_sync,
-                cfg.proxy.clone(),
-                busy,
-                sync_message(code, self.zh).to_owned(),
-                cx,
-            )
+            view.refresh(config, cfg.auto_sync, cfg.proxy.clone(), progress, cx)
         });
     }
 }
 
-pub(super) fn sync_message(code: &str, zh: bool) -> &'static str {
-    let (cn, en) = match code {
-        "" => ("", ""),
-        "saved" => ("已保存", "Saved"),
-        "token_saved" => ("令牌已保存", "Token saved"),
-        "token_cleared" => ("令牌已清除", "Token cleared"),
-        "gist_bound" => ("已绑定 Gist", "Gist linked"),
-        "gist_unbound" => ("已解除绑定", "Gist unlinked"),
-        "validated" => ("验证通过", "Token verified"),
-        "pushed" => ("推送成功", "Pushed"),
-        "pulled" => ("拉取成功", "Pulled"),
-        "up_to_date" => ("远端没有更新", "Remote is up to date"),
-        "remote_newer" => ("远端有更新，请先拉取", "Remote is newer. Pull first."),
-        "conflict" => (
-            "版本冲突，请检查远端内容",
-            "Version conflict. Check the remote vault.",
-        ),
-        "reconfirm" => (
-            "本地数据已变化，请重新确认",
-            "Local vault changed. Confirm again.",
-        ),
-        "empty_local" => ("已阻止空库覆盖远端", "Empty vault overwrite blocked"),
-        "no_token" => ("请先保存令牌", "Save a token first"),
-        "unauthorized" => ("验证失败，请检查令牌权限", "Check token permissions"),
-        "unbound" => ("请先绑定 Gist", "Link a Gist first"),
-        "invalid_gist_id" => ("Gist ID 格式错误", "Invalid Gist ID"),
-        "busy" => ("操作进行中", "Operation in progress"),
-        "offline" => ("隔离构建已禁用网络", "Network disabled for this build"),
-        "timeout" => ("连接超时，请核对远端状态", "Timed out. Check remote state."),
-        "retry_pending" => (
-            "推送暂时失败，将自动重试",
-            "Push failed. Will retry automatically.",
-        ),
-        "temporary" => (
-            "服务暂时不可用，请稍后推送",
-            "Service unavailable. Push again later.",
-        ),
-        "not_found" => ("未找到 Gist", "Gist not found"),
-        "pull_failed" | "save_failed" => ("本地保存失败", "Local save failed"),
-        "secret_failed" | "secret_mismatch" => ("凭据存储失败", "Credential storage failed"),
-        _ => (
-            "同步失败，请检查配置和网络",
-            "Sync failed. Check settings and network.",
-        ),
-    };
-    if zh {
-        cn
-    } else {
-        en
-    }
-}
+pub(super) use crate::ui::settings::sync::sync_message;
 
 #[cfg(test)]
 mod tests {
